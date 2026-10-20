@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -243,19 +245,40 @@ void asyncStop() {
 }
 
 // ---- surface 路径（P4-C）---------------------------------------------------
-// 同一时刻仅一个 surface 会话；渲染器内部自带 GL 线程，这里只保护指针切换。
+// 多路并发：**每个会话各自持有一个渲染器**，按 session 句柄索引（FACEP-020 多路改造）。
+// 渲染器内部自带 GL 线程，这里只保护注册表的增删查。
 std::mutex g_surfaceMutex;
-EncoderSurfaceRenderer* g_surfaceRenderer = nullptr;
-mr_session* g_surfaceSession = nullptr;
+std::map<mr_session*, std::unique_ptr<EncoderSurfaceRenderer>> g_surfaceRenderers;
 
-/// 停止并销毁 surface 渲染器（须在 eof/stop/close 之前调用，避免 eof 后仍有 notify）。
-void surfaceStopInternal() {
-    std::lock_guard<std::mutex> lk(g_surfaceMutex);
-    if (g_surfaceRenderer != nullptr) {
-        g_surfaceRenderer->Stop();
-        delete g_surfaceRenderer;
-        g_surfaceRenderer = nullptr;
-        g_surfaceSession = nullptr;
+/// 停止并销毁**指定会话**的 surface 渲染器（幂等）。
+/// 必须在 eof/stop/close 之前调用，避免 eof 后仍有 notify；
+/// 传 nullptr 时不做任何事。
+///
+/// 注意：Stop() 会 join 渲染器内部 GL 线程，**必须放在锁外**执行，
+/// 否则一路停止时会阻塞其它路的投帧（查表/摘除在锁内，join 在锁外）。
+void surfaceStopInternal(mr_session* session) {
+    if (session == nullptr) return;
+    std::unique_ptr<EncoderSurfaceRenderer> dead;
+    {
+        std::lock_guard<std::mutex> lk(g_surfaceMutex);
+        auto it = g_surfaceRenderers.find(session);
+        if (it == g_surfaceRenderers.end()) return;
+        dead = std::move(it->second);
+        g_surfaceRenderers.erase(it);
+    }
+    if (dead != nullptr) dead->Stop();  // 锁外 join GL 线程
+}
+
+/// 停止并销毁**所有**会话的渲染器（兜底清理，正常流程不应需要）。
+void surfaceStopAll() {
+    std::vector<std::unique_ptr<EncoderSurfaceRenderer>> dead;
+    {
+        std::lock_guard<std::mutex> lk(g_surfaceMutex);
+        for (auto& kv : g_surfaceRenderers) dead.push_back(std::move(kv.second));
+        g_surfaceRenderers.clear();
+    }
+    for (auto& r : dead) {
+        if (r != nullptr) r->Stop();
     }
 }
 
@@ -334,19 +357,21 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativeWaitSession(
 JNIEXPORT jint JNICALL
 Java_com_skyworth_faceid_media_MediaRecordNative_nativeStop(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
-    surfaceStopInternal();  // 先停 surface 渲染线程（join GL 线程）
-    asyncStop();            // 再停后台推送，避免继续向已中止的会话推帧
-    return mr_session_stop(asSession(handle));
+    mr_session* session = asSession(handle);
+    surfaceStopInternal(session);  // 先停本会话的 surface 渲染线程（join GL 线程）
+    asyncStop();                   // 再停后台推送，避免继续向已中止的会话推帧
+    return mr_session_stop(session);
 }
 
 JNIEXPORT jint JNICALL
 Java_com_skyworth_faceid_media_MediaRecordNative_nativeClose(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
     // 必须先停止异步推送器 / surface 渲染器（join 后台线程），确保它们不再触碰该
-    // session，再 close。
-    surfaceStopInternal();
+    // session，再 close。多路下只停本会话的渲染器，不影响其它路。
+    mr_session* session = asSession(handle);
+    surfaceStopInternal(session);
     asyncStop();
-    return mr_session_close(asSession(handle));
+    return mr_session_close(session);
 }
 
 // ------------------------------------------------------------------
@@ -488,11 +513,12 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativePushUyvyFrame(
 JNIEXPORT jint JNICALL
 Java_com_skyworth_faceid_media_MediaRecordNative_nativePushFrameEof(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
-    // 先停 surface 渲染线程 + 后台推送（避免 eof 之后还有 push/notify 进入），
-    // 再发 eof 收尾。
-    surfaceStopInternal();
+    // 先停本会话的 surface 渲染线程 + 后台推送（避免 eof 之后还有 push/notify 进入），
+    // 再发 eof 收尾。多路下逐路调用，互不影响。
+    mr_session* session = asSession(handle);
+    surfaceStopInternal(session);
     asyncStop();
-    return mr_session_push_frame_eof(asSession(handle));
+    return mr_session_push_frame_eof(session);
 }
 
 // ------------------------------------------------------------------
@@ -583,7 +609,7 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceStart(
         return MR_ERROR_RUNTIME;
     }
 
-    surfaceStopInternal();  // 替换旧渲染器（通常为 null）
+    surfaceStopInternal(session);  // 只替换本会话的旧渲染器（多路下不影响其它路）
 
     EncoderSurfaceRenderer* renderer = EncoderSurfaceRenderer::Create(window, w, h, session);
     if (renderer == nullptr) {
@@ -592,8 +618,7 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceStart(
     }
     {
         std::lock_guard<std::mutex> lk(g_surfaceMutex);
-        g_surfaceRenderer = renderer;
-        g_surfaceSession = session;
+        g_surfaceRenderers[session].reset(renderer);
     }
     if (outSize != nullptr) {
         const jint vals[2] = {w, h};
@@ -618,19 +643,22 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceEnqueue(
         LOGE("AHardwareBuffer_fromHardwareBuffer failed");
         return MR_ERROR_INVALID_ARGUMENT;
     }
-    std::lock_guard<std::mutex> lk(g_surfaceMutex);
-    if (g_surfaceRenderer == nullptr || g_surfaceSession != session) {
-        return MR_ERROR_STATE;
+    {
+        std::lock_guard<std::mutex> lk(g_surfaceMutex);
+        auto it = g_surfaceRenderers.find(session);
+        if (it == g_surfaceRenderers.end() || it->second == nullptr) {
+            return MR_ERROR_STATE;
+        }
+        it->second->Enqueue(buffer, width, height, timestampUs);
     }
-    g_surfaceRenderer->Enqueue(buffer, width, height, timestampUs);
     return MR_OK;
 }
 
-/// 停止并释放 surface 渲染器（幂等）。
+/// 停止并释放**本会话**的 surface 渲染器（幂等）。
 JNIEXPORT jint JNICALL
 Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceStop(
-    JNIEnv* /*env*/, jobject /*thiz*/, jlong /*handle*/) {
-    surfaceStopInternal();
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    surfaceStopInternal(asSession(handle));
     return MR_OK;
 }
 
@@ -638,18 +666,20 @@ Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceStop(
 /// [drawn, dropped, drawFailures, notifyFailures, lastDrawUs, lastConvertUs, zeroCopy]。
 JNIEXPORT jlongArray JNICALL
 Java_com_skyworth_faceid_media_MediaRecordNative_nativeSurfaceStats(
-    JNIEnv* env, jobject /*thiz*/, jlong /*handle*/) {
+    JNIEnv* env, jobject /*thiz*/, jlong handle) {
     jlong vals[7] = {0, 0, 0, 0, 0, 0, 0};
     {
         std::lock_guard<std::mutex> lk(g_surfaceMutex);
-        if (g_surfaceRenderer != nullptr) {
-            vals[0] = g_surfaceRenderer->drawnFrames();
-            vals[1] = g_surfaceRenderer->droppedFrames();
-            vals[2] = g_surfaceRenderer->drawFailures();
-            vals[3] = g_surfaceRenderer->notifyFailures();
-            vals[4] = g_surfaceRenderer->lastDrawUs();
-            vals[5] = g_surfaceRenderer->lastConvertUs();
-            vals[6] = g_surfaceRenderer->zeroCopy();
+        auto it = g_surfaceRenderers.find(asSession(handle));
+        if (it != g_surfaceRenderers.end() && it->second != nullptr) {
+            EncoderSurfaceRenderer* r = it->second.get();
+            vals[0] = r->drawnFrames();
+            vals[1] = r->droppedFrames();
+            vals[2] = r->drawFailures();
+            vals[3] = r->notifyFailures();
+            vals[4] = r->lastDrawUs();
+            vals[5] = r->lastConvertUs();
+            vals[6] = r->zeroCopy();
         }
     }
     jlongArray arr = env->NewLongArray(7);
