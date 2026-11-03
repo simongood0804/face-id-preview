@@ -226,9 +226,11 @@ class BehaviorMonitorActivity : AppCompatActivity() {
         // 画人脸框（仅框，不依赖行为类别）
         drawFaceBox(result)
 
-        val rawClass = result.behaviorClass
-        if (rawClass < 0f) {
-            // 无人脸/行为无效：共享状态机内部已复位，这里仅同步 UI 为"正常"
+        // face-sdk 1.0.6：行为结果来自 behaviorDetClasses（检测模式），旧 behaviorClass 在
+        // 检测模式下恒为 0，不能用于判断"无人脸/无效"。这里以"是否检出人脸框"为准。
+        val hasFace = result.faceRect != null
+        if (!hasFace) {
+            // 无人脸：共享状态机内部已复位，这里仅同步 UI 为"正常"
             if (mLastBehaviorClass != -1) {
                 mLastBehaviorClass = -1
                 mStatusText.text = getString(R.string.behavior_normal)
@@ -236,22 +238,25 @@ class BehaviorMonitorActivity : AppCompatActivity() {
             return
         }
 
-        // 读取共享层时序确认结果
+        // 读取共享层时序确认结果（共享层已按 behaviorDetClasses 聚合）
         val confirmed = mAlgoSession?.lastBehaviorClass ?: BehaviorStateMachine.CLASS_NORMAL
         if (confirmed == mLastBehaviorClass) return
         mLastBehaviorClass = confirmed
 
-        // 类别变化时打印完整行为结果（含概率分布与当前生效延时），便于核对算法与实际判定
-        val probs = result.behaviorProbsSafe
+        // 类别变化时打印完整行为结果（含检测明细与当前生效延时），便于核对算法与实际判定
         val d = mAlgoSession?.behaviorDelaysSnapshot()
-        Log.i(TAG, "behavior: raw=${rawClass.toInt()} confirmed=$confirmed " +
+        val detDesc = if (result.behaviorDetCount > 0) {
+            val cls = result.behaviorDetClasses
+            val sc = result.behaviorDetScores
+            (0 until result.behaviorDetCount).joinToString(prefix = "[", postfix = "]") { i ->
+                "c${cls?.getOrNull(i) ?: -1}:${"%.2f".format(sc?.getOrNull(i) ?: 0f)}"
+            }
+        } else "none"
+        Log.i(TAG, "behavior: mode=${result.behaviorMode} detCnt=${result.behaviorDetCount} " +
+                "dets=$detDesc confirmed=$confirmed " +
                 "source=AlgoSession " +
                 "delays=[smoke in=${d?.get(0)}ms out=${d?.get(1)}ms, " +
-                "phone in=${d?.get(2)}ms out=${d?.get(3)}ms] " +
-                (probs?.let {
-                    "probs=[normal=%.2f smoking=%.2f phone=%.2f]".format(
-                        it.getOrElse(0) { 0f }, it.getOrElse(1) { 0f }, it.getOrElse(2) { 0f })
-                } ?: "probs=null"))
+                "phone in=${d?.get(2)}ms out=${d?.get(3)}ms]")
 
         val text = when (confirmed) {
             BehaviorStateMachine.CLASS_SMOKING -> getString(R.string.behavior_smoking)

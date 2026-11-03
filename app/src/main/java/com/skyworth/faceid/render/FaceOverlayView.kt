@@ -53,6 +53,23 @@ class FaceOverlayView @JvmOverloads constructor(
         strokeWidth = 4f
     }
 
+    /**
+     * 粉色画笔：行为检测框（face-sdk 1.0.6 behaviorDetBoxes）。
+     * 用于标出算法检出的小目标（人眼/嘴/烟/手机），与"人脸框"区分。
+     */
+    private val mBehaviorBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0xFF, 0x69, 0xB4)  // hot pink
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+
+    /** 行为检测框的类别标签画笔（粉色系，小字，画在框上方）。 */
+    private val mBehaviorLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0xFF, 0x69, 0xB4)
+        textSize = 26f
+        style = Paint.Style.FILL
+    }
+
     /** 标签文字画笔。 */
     private val mLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -234,6 +251,18 @@ class FaceOverlayView @JvmOverloads constructor(
         postInvalidate()
     }
 
+    /**
+     * 行为检测类别 ID → 显示名（与 face-sdk 1.0.6 `FaceFlag.BEHAVIOR_DET_*` 对应）。
+     * 0=睁眼、1=闭眼、2=抽烟、3=打电话；未知返回 "cls{id}"。
+     */
+    private fun behaviorClassName(classId: Int): String = when (classId) {
+        0 -> "OPEN_EYE"
+        1 -> "CLOSED_EYE"
+        2 -> "SMOKING"
+        3 -> "PHONE"
+        else -> "cls$classId"
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val faces = mFaces
@@ -262,9 +291,27 @@ class FaceOverlayView @JvmOverloads constructor(
 
             when (drawMode) {
                 DRAW_MODE_BEHAVIOR -> {
-                    // 行为监测：仅画人脸框（绿=有效人脸，红=spoof），不含文字/关键点/箭头
+                    // 行为监测：人脸框（绿=有效人脸，红=spoof）+ 行为检测目标框（粉色）
                     val boxPaint = if (face.type == FaceType.DETECTED) mGreenPaint else mRedPaint
                     canvas.drawRect(left, top, right, bottom, boxPaint)
+
+                    // 行为检测框（face-sdk 1.0.6）：粉色框 + 类别/置信度标签
+                    face.behaviorDets?.forEach { det ->
+                        val dl = det.rect.left * scaleX
+                        val dt = det.rect.top * scaleY
+                        val dr = det.rect.right * scaleX
+                        val db = det.rect.bottom * scaleY
+                        canvas.drawRect(dl, dt, dr, db, mBehaviorBoxPaint)
+
+                        // 类别名 + 置信度（画在框上方；太靠上时画到框内），带半透明背景保证可读
+                        val label = "%s %.2f".format(behaviorClassName(det.classId), det.score)
+                        val labelW = mBehaviorLabelPaint.measureText(label)
+                        val labelH = mBehaviorLabelPaint.textSize
+                        val labelTop = if (dt - labelH - 4 < 0f) dt else dt - labelH - 4
+                        canvas.drawRect(dl, labelTop, dl + labelW + 6, labelTop + labelH + 2,
+                            mBgPaint)
+                        canvas.drawText(label, dl + 3, labelTop + labelH, mBehaviorLabelPaint)
+                    }
                 }
 
                 DRAW_MODE_RECOGNITION -> {
@@ -691,8 +738,27 @@ class FaceOverlayView @JvmOverloads constructor(
          * 取 F→W 的 `head_hw_rot`（正视时为单位阵，故其欧拉角即相对正前方的偏差）。
          * 用于绘制"俯视小罗盘"：抬头+/低头-、右转+/左转-、右倾+/左倾-。为 null 时不画。
          */
-        val headDeviation: FloatArray? = null
-    )
+        val headDeviation: FloatArray? = null,
+        /**
+         * 行为检测框（face-sdk 1.0.6 `behaviorDetBoxes`），粉色绘制。
+         * 每项 = [x1, y1, x2, y2]（原图像素坐标）+ 类别 + 置信度。
+         * 为空表示该帧未检出（或未启用 BEHAVIOR 节点）。
+         */
+        val behaviorDets: List<BehaviorDet>? = null
+    ) {
+        /**
+         * 单个行为检测目标。
+         *
+         * @param rect 原图像素坐标下的框
+         * @param classId 类别：0=睁眼、1=闭眼、2=抽烟、3=打电话
+         * @param score 置信度
+         */
+        data class BehaviorDet(
+            val rect: RectF,
+            val classId: Int,
+            val score: Float
+        )
+    }
 
     enum class FaceType { DETECTED, SPOOF }
 

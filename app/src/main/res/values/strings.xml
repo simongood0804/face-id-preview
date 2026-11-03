@@ -138,6 +138,7 @@
     <string name="fusion_fatigue_eye">眼睛：%1$s  开合度 %2$.2f</string>
     <string name="fusion_fatigue_mouth">嘴巴：%1$s  开合度 %2$.2f</string>
     <string name="fusion_behavior_class">行为：%1$s</string>
+    <string name="fusion_switch_local_eye_mouth">眼嘴判定：开=本地68点 / 关=算法输出</string>
     <string name="fusion_zone_hint">分心区域：%1$s</string>
     <string name="fusion_no_face">未检测到人脸</string>
     <string name="fusion_eye_open">睁眼</string>

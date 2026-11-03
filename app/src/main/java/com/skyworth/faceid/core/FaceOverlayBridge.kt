@@ -109,6 +109,38 @@ class FaceOverlayBridge(
     }
 
     /**
+     * 把算法透传的 [IFaceIDAlgorithm.FaceIDResult.behaviorDetBoxes] 组装成可绘制的检测目标列表。
+     *
+     * face-sdk 1.0.6 的行为模型（YOLO11）输出多个小目标框（睁眼/闭眼/抽烟/打电话），
+     * 每个框带类别与置信度。数量以 `behaviorDetCount` 为准，各类数组长度为其上限。
+     *
+     * @return 检测目标列表；无检测（未启用 BEHAVIOR 或该帧未检出）时返回 null。
+     */
+    private fun buildBehaviorDets(
+        result: IFaceIDAlgorithm.FaceIDResult
+    ): List<FaceOverlayView.FaceBox.BehaviorDet>? {
+        val count = result.behaviorDetCount
+        if (count <= 0) return null
+        val boxes = result.behaviorDetBoxes ?: return null
+        val classes = result.behaviorDetClasses
+        val scores = result.behaviorDetScores
+        val n = minOf(count, boxes.size)
+        val out = ArrayList<FaceOverlayView.FaceBox.BehaviorDet>(n)
+        for (i in 0 until n) {
+            val b = boxes[i]
+            if (b == null || b.size < 4) continue
+            out.add(
+                FaceOverlayView.FaceBox.BehaviorDet(
+                    rect = android.graphics.RectF(b[0], b[1], b[2], b[3]),
+                    classId = classes?.getOrNull(i) ?: -1,
+                    score = scores?.getOrNull(i) ?: 0f
+                )
+            )
+        }
+        return out.ifEmpty { null }
+    }
+
+    /**
      * 按模块组装 FaceBox（只填充对应字段，其余用默认值 → 数据隔离）。
      *
      * @param rect 非空人脸框（由调用方解包）。
@@ -169,11 +201,12 @@ class FaceOverlayBridge(
                 headDeviation = result.headDeviation
             )
 
-            // 行为监测：仅画框，只需 rect/type/confidence，其余默认
+            // 行为监测：人脸框 + 行为检测目标框（face-sdk 1.0.6，粉色绘制）
             Module.BEHAVIOR -> FaceOverlayView.FaceBox(
                 rect = rect,
                 type = overlayType,
-                confidence = result.confidence
+                confidence = result.confidence,
+                behaviorDets = buildBehaviorDets(result)
             )
 
             // 融合监测（FACEP-018）：预览仅绘制头朝向罗盘（Y 偏航 / P 俯仰）。

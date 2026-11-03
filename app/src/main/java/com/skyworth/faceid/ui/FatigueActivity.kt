@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import com.skyworth.faceid.R
 import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
 import com.skyworth.faceid.core.AlgoSession
@@ -50,6 +51,14 @@ class FatigueActivity : AppCompatActivity() {
     private lateinit var mDiagStats: TextView
     private lateinit var mDiagCont: TextView
 
+    // ===== 眼嘴双方案详细状态（方案对比诊断） =====
+    private lateinit var mSourceHint: TextView
+    private lateinit var mSdkEye: TextView
+    private lateinit var mSdkMouth: TextView
+    private lateinit var mSdkDet: TextView
+    private lateinit var mLocalEye: TextView
+    private lateinit var mLocalMouth: TextView
+
     private var mAlgoSession: AlgoSession? = null
     private var mFrameSession: FrameSession? = null
     private var mBridge: FaceOverlayBridge? = null
@@ -72,6 +81,22 @@ class FatigueActivity : AppCompatActivity() {
         mDiagLevel = findViewById(R.id.tv_diag_level)
         mDiagStats = findViewById(R.id.tv_diag_stats)
         mDiagCont = findViewById(R.id.tv_diag_cont)
+
+        mSourceHint = findViewById(R.id.tv_source_hint)
+        mSdkEye = findViewById(R.id.tv_sdk_eye)
+        mSdkMouth = findViewById(R.id.tv_sdk_mouth)
+        mSdkDet = findViewById(R.id.tv_sdk_det)
+        mLocalEye = findViewById(R.id.tv_local_eye)
+        mLocalMouth = findViewById(R.id.tv_local_mouth)
+
+        // 眼嘴判定来源切换（方案对比）：开=本地 68 点，关=算法输出（默认）
+        val swLocalEyeMouth = findViewById<SwitchCompat>(R.id.sw_local_eye_mouth)
+        swLocalEyeMouth.isChecked = AlgoSession.get().useLocalEyeMouth
+        swLocalEyeMouth.setOnCheckedChangeListener { _, isChecked ->
+            AlgoSession.get().useLocalEyeMouth = isChecked
+            Log.i(TAG, "switch local eye/mouth -> $isChecked")
+        }
+
         findViewById<Button>(R.id.btn_back_home).setOnClickListener { finish() }
 
         // FACEP-019：疲劳判定引擎统一挂在共享层 AlgoSession（不再本页自持实例）。
@@ -231,7 +256,74 @@ class FatigueActivity : AppCompatActivity() {
             out.eyeCloseCount60s, out.eyeCloseCount20s, out.yawnCount60s)
         mDiagCont.text = getString(R.string.fatigue_diag_cont,
             out.curEyeCloseMs, out.curYawnMs, out.curNoFaceMs)
+
+        renderEyeMouthDetail(out)
     }
+
+    /**
+     * 渲染"眼嘴双方案详细状态"（方案对比诊断区）。
+     *
+     * 数据来源：`AlgoSession.lastResult`（最近一帧完整算法结果），包含
+     * - 算法方案（face-sdk 1.0.6）：`eyeOpen`/`mouthOpen` 布尔、睁/闭眼置信度、
+     *   `mouthOpenRatioSdk`、`behaviorMode`、`behaviorDetCount`；
+     * - 本地方案（68 点）：`eyeOpenLocal`/`mouthOpenLocal` 布尔、EAR/MAR 归一化开合度。
+     */
+    private fun renderEyeMouthDetail(out: FatigueStateMachine.FatigueOutput) {
+        val r = mAlgoSession?.lastResult
+
+        // 当前生效来源
+        val useLocal = mAlgoSession?.useLocalEyeMouth ?: false
+        mSourceHint.text = if (useLocal) {
+            "当前生效：本地 68 点（EAR/MAR）"
+        } else {
+            "当前生效：算法输出（SDK YOLO11）"
+        }
+
+        if (r == null) {
+            mSdkEye.text = "算法 眼睛：-"
+            mSdkMouth.text = "算法 嘴巴：-"
+            mSdkDet.text = "算法 检测：-"
+            mLocalEye.text = "本地 眼睛：-"
+            mLocalMouth.text = "本地 嘴巴：-"
+            return
+        }
+
+        // ===== 算法方案（透传字段）=====
+        val sdkEye = if (r.eyeOpen) "睁眼" else "闭眼"
+        val openScore = r.eyeOpenScore
+        val closedScore = r.eyeClosedScore
+        mSdkEye.text = buildString {
+            append("算法 眼睛：").append(sdkEye)
+            append("  分[睁=").append(fmtScore(openScore))
+            append(" 闭=").append(fmtScore(closedScore)).append(']')
+        }
+        mSdkMouth.text = "算法 嘴巴：${if (r.mouthOpen) "张嘴" else "闭嘴"}" +
+                "  ratio=${"%.2f".format(r.mouthOpenRatioSdk)}"
+        mSdkDet.text = "算法 检测：mode=${r.behaviorMode}" +
+                "  detCnt=${r.behaviorDetCount}" +
+                (if (r.behaviorDetCount > 0) "" else "（该帧未检出眼部目标）")
+
+        // ===== 本地方案（68 点 EAR/MAR）=====
+        val localValid = r.eyeMouthLocalValid
+        val localEyeState = when {
+            !localValid -> "无效"
+            r.eyeOpenLocal -> "睁眼"
+            else -> "闭眼"
+        }
+        mLocalEye.text = "本地 眼睛：$localEyeState" +
+                "  开合度=${"%.2f".format(out.eyeOpenRatio)}"
+        val localMouthState = when {
+            !localValid -> "无效"
+            r.mouthOpenLocal -> "张嘴"
+            else -> "闭嘴"
+        }
+        mLocalMouth.text = "本地 嘴巴：$localMouthState" +
+                "  开合度=${"%.2f".format(out.mouthOpenRatio)}" +
+                if (localValid) "" else "（68 点不全）"
+    }
+
+    /** 置信度格式化：<0 表示该类别未检出。 */
+    private fun fmtScore(v: Float): String = if (v < 0f) "--" else "%.2f".format(v)
 
     private fun levelText(level: FatigueRule.Level): String = when (level) {
         FatigueRule.Level.NONE -> "正常"
@@ -251,7 +343,11 @@ class FatigueActivity : AppCompatActivity() {
         private const val ORIGINAL_HEIGHT = 1300
 
         /** 疲劳监测模块算法流程（只需检测 + 68点眼嘴开合，不需识别/头姿/视线）。 */
+        // face-sdk 1.0.6：睁闭眼（OPEN_EYE/CLOSED_EYE）与张嘴（mouthOpen）均由 BEHAVIOR 节点输出，
+        // 疲劳判定依赖这些结果，故必须启用 BEHAVIOR；未启用时 behaviorDetCount 恒为 0、
+        // eyeOpenScore/eyeClosedScore 恒为 -1，算法方案的眼睛/嘴巴状态将不可用。
         private val FATIGUE_FLAG = atlas.face.sdk.FaceFlag.DETECTION or
-            atlas.face.sdk.FaceFlag.LANDMARK
+            atlas.face.sdk.FaceFlag.LANDMARK or
+            atlas.face.sdk.FaceFlag.BEHAVIOR
     }
 }

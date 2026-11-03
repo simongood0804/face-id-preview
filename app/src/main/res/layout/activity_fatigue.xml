@@ -79,6 +79,65 @@
             android:textColor="#FFFFFF"
             android:textSize="13sp" />
 
+        <!-- 眼嘴判定来源切换（方案对比）：
+             关 = 算法方案（face-sdk 1.0.6 YOLO11 + SDK mouthOpen），默认
+             开 = 本地方案（68 点 EAR/MAR + 动态校准） -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/sw_local_eye_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginTop="6dp"
+            android:text="@string/fusion_switch_local_eye_mouth"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+
+        <!-- ===== 眼嘴双方案详细状态（方案对比诊断） ===== -->
+        <TextView
+            android:id="@+id/tv_source_hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textColor="#00E5FF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <!-- 算法方案（face-sdk 1.0.6）透传字段 -->
+        <TextView
+            android:id="@+id/tv_sdk_eye"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_sdk_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_sdk_det"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <!-- 本地方案（68 点 EAR/MAR） -->
+        <TextView
+            android:id="@+id/tv_local_eye"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFE082"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_local_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFE082"
+            android:textSize="12sp" />
+
         <TextView
             android:id="@+id/tv_diag_level"
             android:layout_width="wrap_content"

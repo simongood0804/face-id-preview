@@ -102,6 +102,62 @@
             android:textColor="#CCCCCC"
             android:textSize="14sp" />
 
+        <!-- 眼嘴判定来源切换（与疲劳检测页联动，共享 AlgoSession 状态）：
+             关 = 算法方案（face-sdk 1.0.6 YOLO11 + SDK mouthOpen），默认
+             开 = 本地方案（68 点 EAR/MAR + 动态校准） -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/sw_local_eye_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginTop="4dp"
+            android:text="@string/fusion_switch_local_eye_mouth"
+            android:textColor="#CCCCCC"
+            android:textSize="12sp" />
+
+        <!-- ===== 眼嘴双方案详细状态（与疲劳检测页一致） ===== -->
+        <TextView
+            android:id="@+id/tv_source_hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#00E5FF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tv_sdk_eye"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_sdk_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_sdk_det"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B2EBF2"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_local_eye"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFE082"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_local_mouth"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFE082"
+            android:textSize="12sp" />
+
         <!-- ============ 分心监测（zone 提示） ============ -->
         <TextView
             android:id="@+id/tv_panel_distraction"
