@@ -158,6 +158,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         try {
             mEyeMouthCalibrator.reset()
             mEyeWasOpen = true
+            mEyeWasOpenLocal = true
             Log.i(TAG, "setFlagAndReset: eye/mouth calibrator reset, flag=$flag")
         } catch (e: Exception) {
             Log.w(TAG, "setFlagAndReset: reset error", e)
@@ -217,6 +218,33 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     @Volatile private var mLastDumpPropValue: String? = null
     /** 属性名。 */
     private val PROP_DUMP_ENABLE = "algorithm_face_dump_enable"
+
+    /**
+     * 眼睛/嘴巴判定来源开关的系统属性名。
+     *
+     * - `sdk`（默认）：用 face-sdk 1.0.6 算法输出（YOLO11 四类检测 + SDK mouthOpen）
+     * - `local`：用本地 68 点几何（EAR/MAR + 动态校准）
+     *
+     * 运行期热切换，无需重编/重启：
+     * ```
+     * adb shell setprop algorithm_eye_mouth_source local
+     * adb shell setprop algorithm_eye_mouth_source sdk
+     * ```
+     * 取值无法识别时按 `sdk` 处理。
+     */
+    private val PROP_EYE_MOUTH_SOURCE = "algorithm_eye_mouth_source"
+
+    /** 判定来源默认值（与 [PROP_EYE_MOUTH_SOURCE] 未设置时的行为一致）。 */
+    private val EYE_MOUTH_SOURCE_DEFAULT = "sdk"
+
+    /** 上一次读到的判定来源，用于检测变化并打日志。 */
+    @Volatile private var mLastEyeMouthSource: String? = null
+
+    /**
+     * 写系统属性失败时的进程内兜底值（null = 未设置，按属性读结果处理）。
+     * 车机等系统应用通常有写权限，正常路径不会用到。
+     */
+    @Volatile private var mForceLocalEyeMouth: Boolean? = null
     /** 导出 dump 图像的目标目录（sdcard）。 */
     private val SDCARD_DUMP_DIR = "/sdcard/debugDmsDump"
 
@@ -228,14 +256,22 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     // behavior_mbv2_v26r4qat2ep8（旧 behavior_mbv2_v17 已从 assets 删除），并纳入
     // ptgaze_mpiigaze（眼动）。本清单须与 manifest 严格一致，否则 vendor 目录会因
     // "看似缺文件"而回退到应用内解压目录（走不到设备上的最新模型）。
+    //
+    // 2026-10-20：68 点 + 头姿换代为 tddfa68_int8（单模型同时输出 68 点与头部姿态，
+    // 输出 [1,62] 由 SDK 内部拆分），替换原 pipnet68_int8 + hopenet_mbv2_int8 两个模型
+    // （这两个 dlc 已从 assets 删除，manifest 不再引用）。点位仍为 300W 68 点标准顺序，
+    // 不影响 LandmarkIndexMapping 的区域映射。
+    //
+    // 2026-11-02（face-sdk 1.0.6）：行为模型换代为 behavior_yolo11_mix4_320_int8
+    // （YOLO11，det-box-cropped ROI 320，同时输出 open_eye/closed_eye/smoking/phone 四类），
+    // 原 behavior_mbv2_v26r4qat2ep8_int8 已从 assets 与 manifest 移除。
     private val REQUIRED_MODEL_FILES = listOf(
         "det_500m_int8.dlc",
         "face_antispoof_int8.dlc",
-        "pipnet68_int8.dlc",
+        "tddfa68_int8.dlc",
         "w600k_mbf_int8.dlc",
-        "hopenet_mbv2_int8.dlc",
         "ptgaze_mpiigaze_int8.dlc",
-        "behavior_mbv2_v26r4qat2ep8_int8.dlc",
+        "behavior_yolo11_mix4_320_int8.dlc",
         "manifest.json",
         "dms_calibration.json"
     )
@@ -254,6 +290,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
     /** 眼睛滞回状态：上一帧是否睁眼（滞回区间内维持上一状态，防半开合抖动）。 */
     private var mEyeWasOpen = true
+
+    /**
+     * 本地方案（方案 A）的眼睛滞回状态，与 [mEyeWasOpen]（方案 B/算法）独立维护。
+     * 仅用于双方案对比实测，确认准确率后可连同对比逻辑一并移除。
+     */
+    private var mEyeWasOpenLocal = true
 
     /** 最近一次打印的 faceId 状态键（减少刷屏：仅状态变化时打印）。 */
     private var mLastLoggedFaceKey: String? = null
@@ -517,18 +559,45 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 val calibrated = mEyeMouthCalibrator.thresholds()
                 val eyeOpenRatio = validEst?.let { mEyeMouthCalibrator.normalizeEye(it.aperture) } ?: 1f
                 val mouthOpenRatio = validEst?.let { mEyeMouthCalibrator.normalizeMouth(it.mar) } ?: 0f
-                // 去除眼嘴防抖（FACEP-015 后疲劳引擎用连续量 eyeOpenRatio/mouthOpenRatio，
-                // 布尔仅作渲染标注）：用滞回判定——开合度 ≤0.08 判闭眼、>0.15 判睁眼，
-                // 0.08~0.15 之间维持上一状态（防半开合抖动）。mouthOpen 用张嘴上界。
-                val eyeOpen = if (eyeOpenRatio <= EYE_CLOSE_RATIO) {
-                    false
-                } else if (eyeOpenRatio > EYE_OPEN_RATIO) {
-                    true
-                } else {
-                    mEyeWasOpen // 滞回区间：维持上一状态
+
+                // ===== 方案 A（本地方案）：68 点 EAR/MAR + 动态校准 + 滞回 =====
+                val eyeOpenLocal = when {
+                    eyeOpenRatio <= EYE_CLOSE_RATIO -> false
+                    eyeOpenRatio > EYE_OPEN_RATIO -> true
+                    else -> mEyeWasOpenLocal  // 滞回区间维持上一状态
                 }
-                mEyeWasOpen = eyeOpen
-                val mouthOpen = mouthOpenRatio >= calibrated.mouthOpenRatio  // 开合度高于张嘴上界 → 张嘴
+                mEyeWasOpenLocal = eyeOpenLocal
+                val mouthOpenLocal = mouthOpenRatio >= calibrated.mouthOpenRatio
+
+                // ===== 方案 B（算法方案，face-sdk 1.0.6）：YOLO11 四类检测 + SDK mouthOpen =====
+                // - 眼睛：behaviorDetClasses 中 OPEN_EYE/CLOSED_EYE 取置信度高者；
+                //   两类都没检到时维持上一状态，避免闪烁。
+                // - 嘴巴：SDK 直接给出 mouthOpen 布尔（阈值由 SDK 内部标定）。
+                val eyeVerdict = sdkEyeVerdict(r)
+                val eyeOpenSdk = eyeVerdict?.first ?: mEyeWasOpen
+                mEyeWasOpen = eyeOpenSdk
+                val mouthOpenSdk = r.mouthOpen > 0.5f
+
+                // ===== 按开关选择最终输出（algorithm_eye_mouth_source）=====
+                // sdk（默认）= 方案 B；local = 方案 A。两套状态各自独立维护，切换时不互相污染。
+                val useLocal = useLocalEyeMouth()
+                val eyeOpen = if (useLocal) eyeOpenLocal else eyeOpenSdk
+                val mouthOpen = if (useLocal) mouthOpenLocal else mouthOpenSdk
+
+                // [EYE-CMP] 双方案对比日志：同时打印两套判定与各自依据，用于实测比较准确率。
+                // 采集完成后可移除（连同 eyeOpenLocal / mouthOpenLocal / eyeMouthLocalValid 字段）。
+                Log.d(TAG, "[EYE-CMP] used=%s | A(local): eye=%s mouth=%s | B(sdk): eye=%s mouth=%s | ".format(
+                    if (useLocal) "local" else "sdk",
+                    if (eyeOpenLocal) "OPEN" else "CLOSED",
+                    if (mouthOpenLocal) "OPEN" else "CLOSED",
+                    if (eyeOpenSdk) "OPEN" else "CLOSED",
+                    if (mouthOpenSdk) "OPEN" else "CLOSED") +
+                        "ratio(eye=%.2f mouth=%.2f thMouth=%.2f) ear=%.3f mar=%.4f ".format(
+                            eyeOpenRatio, mouthOpenRatio, calibrated.mouthOpenRatio,
+                            eyeEst?.ear ?: -1f, eyeEst?.mar ?: -1f) +
+                        "sdkEyeScore(open=%.2f closed=%.2f) sdkMouthRatio=%.2f mode=%d detCnt=%d".format(
+                            eyeVerdict?.second?.first ?: -1f, eyeVerdict?.second?.second ?: -1f,
+                            r.mouthOpenRatio, r.behaviorMode, r.behaviorDetCount))
 
                 IFaceIDAlgorithm.FaceIDResult(
                     faceId = faceId,
@@ -589,7 +658,20 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     headDirValid = r.headDirValid,
                     // 行为监测（需 flags&BEHAVIOR）：行为类别 + 概率分布
                     behaviorClass = r.behaviorClass,
-                    behaviorProbs = r.behaviorProbs
+                    behaviorProbs = r.behaviorProbs,
+                    // face-sdk 1.0.6：YOLO11 四类检测结果（ROI_CLS 模式下 behaviorDetCount 为 0）
+                    behaviorDetBoxes = if (r.behaviorDetCount > 0) r.behaviorDetBoxes else null,
+                    behaviorDetScores = if (r.behaviorDetCount > 0) r.behaviorDetScores else null,
+                    behaviorDetClasses = if (r.behaviorDetCount > 0) r.behaviorDetClasses else null,
+                    behaviorDetCount = r.behaviorDetCount,
+                    behaviorMode = r.behaviorMode,
+                    // 双方案对比（临时字段，用于实测比较准确率，确认后可移除）
+                    eyeOpenLocal = eyeOpenLocal,
+                    mouthOpenLocal = mouthOpenLocal,
+                    eyeMouthLocalValid = validEst != null,
+                    eyeOpenScore = eyeVerdict?.second?.first ?: -1f,
+                    eyeClosedScore = eyeVerdict?.second?.second ?: -1f,
+                    mouthOpenRatioSdk = r.mouthOpenRatio
                 )
             } else {
                 // 减少刷屏：无人脸仅在状态转换时打印一次（连续无人脸不刷）
@@ -599,12 +681,48 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 }
                 // 无人脸：输出默认（睁眼/闭嘴），眼睛滞回状态复位为睁眼
                 mEyeWasOpen = true
+                mEyeWasOpenLocal = true
                 IFaceIDAlgorithm.FaceIDResult()
             }
         } catch (e: Exception) {
             Log.e(TAG, "processFrame: failed", e)
             IFaceIDAlgorithm.FaceIDResult()
         }
+    }
+
+    /**
+     * 从 face-sdk 1.0.6 的行为检测结果中解析"眼睛是否睁开"。
+     *
+     * 行为模型（behavior_yolo11_mix4_320）输出四类目标：open_eye / closed_eye / smoking / phone。
+     * 这里只取眼部两类，**置信度高者胜**；两类都没检到（该帧未检出眼部目标）返回 null，
+     * 由调用方维持上一状态，避免每帧抖动。
+     *
+     * 注：仅在 DET 模式下 behaviorDetCount > 0；ROI_CLS 模式返回 null，调用方回退到上一状态。
+     */
+    private fun sdkEyeOpen(r: FaceResult): Boolean? = sdkEyeVerdict(r)?.first
+
+    /**
+     * 同 [sdkEyeOpen]，但额外返回睁眼/闭眼各自的最高置信度（未检出为 -1f），
+     * 供双方案对比日志使用。返回 null 表示该帧未检出眼部目标。
+     */
+    private fun sdkEyeVerdict(r: FaceResult): Pair<Boolean, Pair<Float, Float>>? {
+        val classes = r.behaviorDetClasses ?: return null
+        val scores = r.behaviorDetScores ?: return null
+        val count = minOf(r.behaviorDetCount, classes.size, scores.size)
+        if (count <= 0) return null
+        var bestOpenScore = -1f
+        var bestClosedScore = -1f
+        for (i in 0 until count) {
+            when (classes[i]) {
+                IFaceIDAlgorithm.BEHAVIOR_DET_OPEN_EYE ->
+                    if (scores[i] > bestOpenScore) bestOpenScore = scores[i]
+                IFaceIDAlgorithm.BEHAVIOR_DET_CLOSED_EYE ->
+                    if (scores[i] > bestClosedScore) bestClosedScore = scores[i]
+            }
+        }
+        if (bestOpenScore < 0f && bestClosedScore < 0f) return null  // 未检出眼部目标
+        val open = bestClosedScore <= bestOpenScore                  // 闭眼分更高才算闭眼
+        return Pair(open, Pair(bestOpenScore, bestClosedScore))
     }
 
     override fun release() {
@@ -629,6 +747,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         Log.i(TAG, "onDoorOpened: door open, reset eye/mouth calibrator")
         mEyeMouthCalibrator.reset()
         mEyeWasOpen = true
+        mEyeWasOpenLocal = true
     }
 
     // ============================================================
@@ -1767,6 +1886,57 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     private fun isDumpPropEnabled(value: String?): Boolean {
         return value.equals("1", ignoreCase = true) ||
             value.equals("true", ignoreCase = true)
+    }
+
+    /**
+     * 切换眼睛/嘴巴判定来源（供 UI Switch 调用）。
+     *
+     * 写入系统属性 [PROP_EYE_MOUTH_SOURCE]（`local` / `sdk`），由 [useLocalEyeMouth] 每帧读取生效。
+     * 也支持外部用 `adb shell setprop` 直接改，两条路径等价。
+     */
+    override fun setLocalEyeMouthEnabled(useLocal: Boolean) {
+        val value = if (useLocal) "local" else "sdk"
+        try {
+            val clazz = Class.forName("android.os.SystemProperties")
+            val set = clazz.getMethod("set", String::class.java, String::class.java)
+            set.invoke(null, PROP_EYE_MOUTH_SOURCE, value)
+            Log.i(TAG, "setLocalEyeMouthEnabled: $PROP_EYE_MOUTH_SOURCE=$value")
+        } catch (e: Exception) {
+            // 无写属性权限时，退化为仅本进程生效（直接改内存标志）
+            mForceLocalEyeMouth = useLocal
+            Log.w(TAG, "setLocalEyeMouthEnabled: SystemProperties.set failed, " +
+                    "fallback to in-process flag ($useLocal)", e)
+        }
+    }
+
+    /**
+     * 读取眼睛/嘴巴判定来源：[PROP_EYE_MOUTH_SOURCE]。
+     *
+     * 返回 `true` 表示用**本地方案**（68 点 EAR/MAR），`false` 表示用**算法方案**（SDK 输出）。
+     * 属性缺失/读取失败/取值无法识别时返回 `EYE_MOUTH_SOURCE_DEFAULT` 对应的结果（算法方案）。
+     *
+     * 每帧调用一次，只做一次轻量属性读（与 dump 属性同款，开销可忽略）；
+     * 因此 `adb shell setprop` 后**下一帧即生效**，无需重启应用。
+     */
+    private fun useLocalEyeMouth(): Boolean {
+        // 写属性失败时的进程内兜底优先
+        mForceLocalEyeMouth?.let { return it }
+        val raw = try {
+            val clazz = Class.forName("android.os.SystemProperties")
+            val method = clazz.getMethod("get", String::class.java, String::class.java)
+            (method.invoke(null, PROP_EYE_MOUTH_SOURCE, EYE_MOUTH_SOURCE_DEFAULT) as? String)
+                ?.trim()?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        val source = raw?.takeIf { it.isNotEmpty() } ?: EYE_MOUTH_SOURCE_DEFAULT
+        // 启动后首次读到变化时打一条日志，便于确认切换已生效
+        if (source != mLastEyeMouthSource) {
+            mLastEyeMouthSource = source
+            Log.i(TAG, "eye/mouth source changed -> '$source' " +
+                    "(${if (source == "local") "本地方案 EAR/MAR" else "算法方案 SDK"})")
+        }
+        return source == "local"
     }
 
 

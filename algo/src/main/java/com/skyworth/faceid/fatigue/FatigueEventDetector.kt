@@ -21,11 +21,20 @@ data class FatigueEvent(
 /**
  * 疲劳事件检测器（FACEP-015）。
  *
- * 将逐帧连续量（`eyeOpenRatio` / `mouthOpenRatio`）转化为"闭眼/哈欠事件"，
- * 跟踪状态边沿与持续时长。纯 JVM（时钟由外部注入，便于测试）。
+ * 将逐帧状态量转化为"闭眼/哈欠事件"，跟踪状态边沿与持续时长。
+ * 纯 JVM（时钟由外部注入，便于测试）。
+ *
+ * **2026-11-02（face-sdk 1.0.6）判定来源变更**：
+ * 入参 `eyeOpen` / `mouthOpen` 由"连续开合度"改为**算法直接输出的布尔状态**
+ * （睁闭眼来自 YOLO11 四类检测 `behaviorDetClasses`，张嘴来自 SDK `mouthOpen`），
+ * 取值范围为 0/1：
+ * - `eyeOpen`：**1 = 睁眼**，0 = 闭眼（同向，越大越睁）；
+ * - `mouthOpen`：**1 = 张嘴**，0 = 闭嘴（与旧 `mouthOpenRatio` 的"越大越张"同向）。
+ * 因此下方阈值判断改为 `<= 0.5f` / `>= 0.5f`，规则的 `EYE_CLOSE_RATIO` /
+ * `mouthOpenRatio` 阈值**不再参与判定**（保留仅为兼容既有配置文件）。
  *
  * 判定规则：
- * - 闭眼：`eyeOpenRatio ≤ FatigueRule.EYE_CLOSE_RATIO(0.08)`；
+ * - 闭眼：`eyeOpen ≤ 0.5`（即算法判定为闭眼）；
  * - 哈欠（方案 C，区分说话抖动）：维护一个"张嘴窗口"（从首次嘴开进入，到**持续闭合 ≥
  *   内部确认时长 [yawnCloseEndMs]** 退出）。窗口内用**时间**累计：
  *   - `openAccumMs`：开口（≥阈值）累计时长；
@@ -93,7 +102,7 @@ class FatigueEventDetector(
      *
      * @param nowMs 当前时刻（ms，单调递增）
      */
-    fun onFrame(eyeOpenRatio: Float, mouthOpenRatio: Float, hasFace: Boolean, nowMs: Long): List<FatigueEvent> {
+    fun onFrame(eyeOpen: Float, mouthOpen: Float, hasFace: Boolean, nowMs: Long): List<FatigueEvent> {
         val events = mutableListOf<FatigueEvent>()
 
         // 人脸缺失：不产生事件（无人脸时由状态机走复位逻辑）
@@ -111,8 +120,8 @@ class FatigueEventDetector(
             return events
         }
 
-        // 眼睛：开合度 ≤ 阈值视为闭眼
-        val eyeClosedNow = rule.eyeClose.enabled && eyeOpenRatio <= FatigueRule.EYE_CLOSE_RATIO
+        // 眼睛：算法判定为闭眼（eyeOpen ≤ 0.5，取值 0/1）即视为闭眼
+        val eyeClosedNow = rule.eyeClose.enabled && eyeOpen <= 0.5f
         if (eyeClosedNow && !eyeClosed) {
             eyeClosed = true
             eyeCloseStartMs = nowMs
@@ -123,8 +132,10 @@ class FatigueEventDetector(
         }
         curEyeCloseMs = if (eyeClosed) nowMs - eyeCloseStartMs else 0L
 
-        // 哈欠：张嘴窗口 + 开口占比（方案 C，区分说话抖动）
-        val mouthOpenNow = rule.yawn.enabled && mouthOpenRatio >= rule.yawn.mouthOpenRatio
+        // 哈欠：张嘴窗口 + 开口占比（方案 C，区分说话抖动）。
+        // 张嘴判定改为算法直接输出（mouthOpen ≥ 0.5，取值 0/1）；原基于
+        // mouthOpenRatio(连续量) ≥ rule.yawn.mouthOpenRatio 的阈值不再参与。
+        val mouthOpenNow = rule.yawn.enabled && mouthOpen >= 0.5f
         if (mouthOpenNow) {
             if (!yawnActive) {
                 // 进入张嘴窗口（首次开口）
