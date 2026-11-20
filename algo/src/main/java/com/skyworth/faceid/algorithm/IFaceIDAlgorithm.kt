@@ -223,8 +223,101 @@ interface IFaceIDAlgorithm {
          * 人脸比对的余弦相似度（本帧与已录入库的最高相似度，0.0~1.0）。
          * -1 表示本帧无有效比对结果（库为空 / 人脸过小 / 无人脸）。
          */
-        val matchSimilarity: Float = -1f
+        val matchSimilarity: Float = -1f,
+
+        // ===== face-sdk 1.0.7：eye.dlc 17 点眼部 + 眼球转动中心几何视线 =====
+        /**
+         * 该帧视线是否走「头姿兜底 / 单眼插补」。
+         * `false` = 双眼几何视线融合（或标定前的眼/头加权），`true` = 数据不足退化。
+         */
+        val gazeFallback: Boolean = false,
+        /**
+         * 每眼 17 点眼部关键点（原图像素），`[0]`=左眼、`[1]`=右眼、`[e][k]`= `[x, y]`。
+         * 有效性看 [eyeLandmarksValid] 对应位（bit0 左眼、bit1 右眼）。
+         */
+        val eyeLandmarks: Array<Array<FloatArray>>? = null,
+        /** 17 点眼部关键点有效性：bit0 = 左眼、bit1 = 右眼。 */
+        val eyeLandmarksValid: Int = 0,
+        /**
+         * 每只眼的虹膜中心像素坐标（原图，含畸变），`[e]` = `[x, y]`。
+         * 与几何视线 `normalize(I - R)` 中的 I 同源，用于绘制「转动中心 → 虹膜中心」连线。
+         */
+        val eyeIrisXY: Array<FloatArray>? = null,
+        /** 眼部几何质量门控：bit0 = 左眼可信，bit1 = 右眼可信。 */
+        val eyeIrisValid: Int = 0,
+        /** 每眼虹膜中心相对眼角中点的水平偏移（无量纲）。 */
+        val eyeIrisU: FloatArray? = null,
+        /** 每眼虹膜中心相对眼角中点的竖直偏移（无量纲，正=图像下方）。 */
+        val eyeIrisV: FloatArray? = null,
+        /** 每眼相机系总俯仰（度，正=低头）。 */
+        val eyeTotalPitch: FloatArray? = null,
+        /** 每眼偏航（度）。标定转动中心后为相机系绝对视线角。 */
+        val eyeAngleYaw: FloatArray? = null,
+        /** 每眼眼动俯仰（度）= 总俯仰 − 头姿俯仰。 */
+        val eyeAnglePitch: FloatArray? = null,
+        /** 每眼滚转（度，调试用）。 */
+        val eyeAngleRoll: FloatArray? = null,
+        /**
+         * 每眼**视线偏航角**（度，显示口径 **Y+ 左**），由几何视线单位向量换算。
+         *
+         * 外参标定后（`gazeWorldValid == 1`）为**车辆系**角度（由 `gazeWorldDir`
+         * 换算，`-atan2(vx, vy)`）；否则回退相机系（由 `gazeCamDir` 换算，
+         * `atan2(-gx, -gz)`）。无效眼（`eyeIrisValid` 位为 0 或向量退化）为
+         * `NaN`——不要当成 0°（正前方）。
+         */
+        val eyeGazeYaw: FloatArray? = null,
+        /**
+         * 每眼**视线俯仰角**（度，显示口径 **P+ 抬头**）。
+         * 数据源与符号约定同 [eyeGazeYaw]；无效眼为 `NaN`。
+         */
+        val eyeGazePitch: FloatArray? = null
     ) {
+        /**
+         * 车辆系**融合视线**方向角（度，显示口径 **Y+ 左**）。
+         *
+         * 由两眼 `gazeWorldDir`（车辆系，外参标定后有效）平均后换算；
+         * 外参无效或两眼向量均退化（如 -50° 哨兵兜底帧）时为 `NaN`。
+         */
+        val gazeVehicleYaw: Float
+            get() = vehicleGazeAngles().first
+
+        /** 车辆系融合视线俯仰（度，P+ 抬头）；不可用为 `NaN`。 */
+        val gazeVehiclePitch: Float
+            get() = vehicleGazeAngles().second
+
+        /** 两眼车辆系视线向量平均 → (yaw, pitch)；不可用返回 NaN。 */
+        private fun vehicleGazeAngles(): Pair<Float, Float> {
+            val dirs = gazeWorldDir ?: return Pair(Float.NaN, Float.NaN)
+            if (gazeWorldValid != 1) return Pair(Float.NaN, Float.NaN)
+            var sumX = 0f
+            var sumY = 0f
+            var sumZ = 0f
+            var count = 0
+            for (eye in 0 until 2) {
+                val v = dirs.getOrNull(eye) ?: continue
+                if (v.size < 3) continue
+                val norm = Math.sqrt(
+                    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).toDouble()
+                )
+                if (norm < 0.5) continue
+                sumX += (v[0] / norm).toFloat()
+                sumY += (v[1] / norm).toFloat()
+                sumZ += (v[2] / norm).toFloat()
+                count++
+            }
+            if (count == 0) return Pair(Float.NaN, Float.NaN)
+            val norm = Math.sqrt(
+                (sumX * sumX + sumY * sumY + sumZ * sumZ).toDouble()
+            )
+            if (norm < 0.5) return Pair(Float.NaN, Float.NaN)
+            val yaw = -Math.toDegrees(
+                Math.atan2((sumX / norm).toDouble(), (sumY / norm).toDouble())
+            ).toFloat()
+            val pitch = Math.toDegrees(
+                Math.asin((sumZ / norm).toDouble().coerceIn(-1.0, 1.0))
+            ).toFloat()
+            return Pair(yaw, pitch)
+        }
         /** 头部姿态 6D 旋转（防御性拷贝，null 保持 null）。 */
         val headPose6dSafe: FloatArray? = headPose6d?.copyOf()
         // ===== face-sdk 1.0.3 新增字段的防御性拷贝（null 保持 null）=====
@@ -265,6 +358,18 @@ interface IFaceIDAlgorithm {
         val headDirSafe: FloatArray? = headDir?.copyOf()
         /** 行为类别概率分布（防御性拷贝）。 */
         val behaviorProbsSafe: FloatArray? = behaviorProbs?.copyOf()
+
+        // ===== face-sdk 1.0.7：眼部几何可用性便捷判断（避免误用全 0 数据）=====
+        /** 左眼虹膜几何可信（eyeIrisValid bit0）。 */
+        val leftEyeIrisValid: Boolean = (eyeIrisValid and 0x1) != 0
+        /** 右眼虹膜几何可信（eyeIrisValid bit1）。 */
+        val rightEyeIrisValid: Boolean = (eyeIrisValid and 0x2) != 0
+        /** 两眼虹膜几何均可信（基准标定优先选这类帧）。 */
+        val bothEyesIrisValid: Boolean = (eyeIrisValid and 0x3) == 0x3
+        /** 左眼 17 点眼部关键点可用（eyeLandmarksValid bit0）。 */
+        val leftEyeLandmarksValid: Boolean = (eyeLandmarksValid and 0x1) != 0
+        /** 右眼 17 点眼部关键点可用（eyeLandmarksValid bit1）。 */
+        val rightEyeLandmarksValid: Boolean = (eyeLandmarksValid and 0x2) != 0
 
         /** Face ID 唯一标识，不为 null。 */
         val faceId: String = faceId ?: ""
@@ -469,6 +574,57 @@ interface IFaceIDAlgorithm {
     fun setLocalEyeMouthEnabled(useLocal: Boolean) {
         // 默认忽略
     }
+
+    // ============================================================
+    // 视线基准（base）标定 —— face-sdk 1.0.7 眼球转动中心模型
+    // 默认空实现；支持 eye.dlc 几何视线的实现应重写（见 FaceIDAlgorithmImpl）。
+    // 基准是**进程级共享**：在分心监测页标定一次，融合监测页直接复用。
+    // ============================================================
+
+    /** 当前生效的视线基准；未标定为 null。 */
+    fun currentGazeBase(): GazeBaseCalibration? = null
+
+    /** 是否正在采集基准帧。 */
+    fun isGazeBaseCapturing(): Boolean = false
+
+    /**
+     * 开始采集视线基准。
+     *
+     * 实现约定：调用后由算法线程在后续帧里挑一帧质量最好的正视帧，
+     * 采满/超时后自动完成标定并回调（[onGazeBaseChanged] 或 UI 轮询）。
+     */
+    fun beginGazeBaseCapture() {}
+
+    /** 取消采集（不生成基准）。 */
+    fun cancelGazeBaseCapture() {}
+
+    /** 采集进度 0.0 ~ 1.0（UI 进度提示用）。 */
+    fun gazeBaseProgress(): Float = 0f
+
+    /** 采集窗口内已收集的候选帧数。 */
+    fun gazeBaseCandidateFrames(): Int = 0
+
+    /** 最近一次采集被放弃的原因（UI 提示用）；无异常时为 null。 */
+    fun gazeBaseRejectReason(): String? = null
+
+    /** 基准变化回调（标定成功时触发，可能在算法线程）。 */
+    var onGazeBaseChanged: ((GazeBaseCalibration) -> Unit)?
+
+    /**
+     * 当前生效的相机内参 `[fx, fy, cx, cy, width, height]`（来自标定文件）。
+     *
+     * 供展示层把 `eyeCenterCam`（3D，mm）投影回原图绘制视线箭头。
+     * 默认返回 null；支持投影的实现应重写。
+     */
+    fun cameraIntrinsic(): FloatArray? = null
+
+    /**
+     * 当前生效的相机畸变 `[k1, k2, p1, p2]`。
+     *
+     * 3D 点由去畸变射线反投影得到，投影回原图需再施加该畸变模型。
+     * 默认返回 null（按零畸变处理）；支持投影的实现应重写。
+     */
+    fun cameraDistortion(): FloatArray? = null
 
     companion object {
         /** 行为模式：ROI 分类（输出 behaviorClass / behaviorProbs）。对应 AAR BEHAVIOR_MODE_ROI_CLS=0。 */

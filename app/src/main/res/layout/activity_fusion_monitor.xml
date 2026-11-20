@@ -178,6 +178,35 @@
             android:textColor="#FFFFFF"
             android:textSize="16sp" />
 
+        <!-- ============ 眼动融合视线（face-sdk 1.0.7 几何视线） ============ -->
+        <TextView
+            android:id="@+id/tv_panel_gaze"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="@string/fusion_panel_gaze"
+            android:textColor="#00E5FF"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tv_gaze_eye"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text=""
+            android:textColor="#FFFFFF"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/tv_eye_base_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="@string/fusion_eye_base_none"
+            android:textColor="#CCCCCC"
+            android:textSize="14sp" />
+
         <!-- ============ 行为监测结果分区 ============ -->
         <TextView
             android:id="@+id/tv_panel_behavior"

@@ -265,13 +265,19 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     // 2026-11-02（face-sdk 1.0.6）：行为模型换代为 behavior_yolo11_mix4_320_int8
     // （YOLO11，det-box-cropped ROI 320，同时输出 open_eye/closed_eye/smoking/phone 四类），
     // 原 behavior_mbv2_v26r4qat2ep8_int8 已从 assets 与 manifest 移除。
+    //
+    // 2026-11-20（face-sdk 1.0.7，dev_gaze_new 新视线方案）：
+    // - 眼动不再是 ptgaze_mpiigaze，改为 **eye.dlc 17 点眼部** + 眼球转动中心几何模型；
+    // - ptgaze_mpiigaze_int8.dlc 已从 assets 与 manifest 移除，新增 eye.dlc；
+    // - 视线需在分心页「拍摄基准」标定一次（SDK calibrateGazeCenter），基准帧持久化后
+    //   每次初始化重新标定，基准在进程内共享给融合页。
     private val REQUIRED_MODEL_FILES = listOf(
         "det_500m_int8.dlc",
         "face_antispoof_int8.dlc",
         "tddfa68_int8.dlc",
         "w600k_mbf_int8.dlc",
-        "ptgaze_mpiigaze_int8.dlc",
         "behavior_yolo11_mix4_320_int8.dlc",
+        "eye.dlc",
         "manifest.json",
         "dms_calibration.json"
     )
@@ -288,6 +294,52 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** 眼睛/嘴巴阈值动态校准器（维护睁/闭眼、张/闭嘴基准，动态换算阈值）。 */
     private val mEyeMouthCalibrator = EyeMouthCalibrator()
 
+    // ============================================================
+    // 视线基准（base）标定 —— 眼球转动中心几何视线（face-sdk 1.0.7）
+    // ============================================================
+    // SDK 的转动中心只能由「一帧正视图像」现场标定，没有导出/回灌接口，
+    // 所以这里：挑一帧质量最好的正视帧 → calibrateGazeCenter → 把该帧原始
+    // 像素落盘（GazeBaseStore），下次初始化原样回灌重新标定。
+
+    /** 当前生效的基准；null = 未标定（此时 SDK 走标定前的眼/头加权视线）。 */
+    @Volatile
+    private var mGazeBase: GazeBaseCalibration? = null
+
+    /** 基准变化回调（在算法线程触发，UI 层需自行切线程）。 */
+    @Volatile
+    override var onGazeBaseChanged: ((GazeBaseCalibration) -> Unit)? = null
+
+    /** 是否正在采集基准帧。 */
+    @Volatile
+    private var mGazeBaseCapturing = false
+
+    /** 采集开始时刻（`elapsedRealtime`，含 1s 前置延迟）。 */
+    private var mGazeBaseBeginMs = 0L
+
+    /** 采集窗口内两眼几何可信的候选帧数。 */
+    private var mGazeBaseCandidateFrames = 0
+
+    /** 最近一次采集失败原因（UI 提示用，成功后清空）。 */
+    @Volatile
+    private var mGazeBaseRejectReason: String? = null
+
+    /** 当前最优候选帧的评分（两眼可信优先，其次头姿偏差最小）。 */
+    private var mGazeBestScore = -1f
+
+    /** 当前最优候选帧的原始 RGB 像素（仅在评分更优时拷贝，避免每帧 6MB 复制）。 */
+    private var mGazeBestFrame: ByteArray? = null
+    private var mGazeBestWidth = 0
+    private var mGazeBestHeight = 0
+    private var mGazeBestIris = FloatArray(4)
+
+    /** 相机内参缓存 `[fx, fy, cx, cy, width, height]`（标定文件加载后读取，供渲染层投影）。 */
+    @Volatile
+    private var mCameraIntrinsic: FloatArray? = null
+
+    /** 相机畸变缓存 `[k1, k2, p1, p2]`（投影回原图时必须施加同一畸变模型）。 */
+    @Volatile
+    private var mCameraDistortion: FloatArray? = null
+
     /** 眼睛滞回状态：上一帧是否睁眼（滞回区间内维持上一状态，防半开合抖动）。 */
     private var mEyeWasOpen = true
 
@@ -299,6 +351,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
     /** 最近一次打印的 faceId 状态键（减少刷屏：仅状态变化时打印）。 */
     private var mLastLoggedFaceKey: String? = null
+
+    /** [GAZE-DIAG] 诊断日志节流计数器（约每 30 帧一条）。 */
+    private var mGazeDiagCounter = 0
 
     init {
         for (i in 0 until MAX_FACES) {
@@ -427,6 +482,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
             mFaceSDK = sdk
 
+            // 5.0 缓存相机内参/畸变（渲染层做 3D→2D 投影绘制视线箭头用）
+            cacheCameraParams(sdk)
+
+            // 5.1 恢复上次保存的视线基准（必须在 loadZoneConfig 之后：标定依赖内参）
+            restoreGazeBase(context)
+
             // 6. 初始分心时长阈值（车速未知 → GB/T 41797 的 3000ms；
             //    后续 setVehicleSpeed 会按 ADDW 档位更新）
             setVehicleSpeed(-1f)
@@ -492,6 +553,10 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     }
                 }
             }
+
+            // 视线基准采集：在算法线程内串行评估候选帧（两眼几何可信 + 头姿最正者胜出）
+            feedGazeBaseFrame(frameData, width, height,
+                if (n > 0 && n <= MAX_FACES) mAARResults[0] else null)
 
             if (n > 0 && n <= MAX_FACES) {
                 val r = mAARResults[0]!!
@@ -623,6 +688,10 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                             eyeVerdict?.second?.first ?: -1f, eyeVerdict?.second?.second ?: -1f,
                             r.mouthOpenRatio, r.behaviorMode, r.behaviorDetCount))
 
+                // 每眼视线角（左下角 6 罗盘 / 左侧明细用；无效眼填 NaN）。
+                // 外参标定后 gaze_world 有效 → 车辆系角度（显示口径 Y+左/P+抬头）。
+                val eyeGazeAngles = computeEyeGazeAngles(r)
+
                 IFaceIDAlgorithm.FaceIDResult(
                     faceId = faceId,
                     confidence = confidence,
@@ -697,7 +766,22 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     eyeClosedScore = eyeVerdict?.second?.second ?: -1f,
                     mouthOpenRatioSdk = r.mouthOpenRatio,
                     // 已确认身份的相似度（与显示姓名同源；无确认身份时为 -1）
-                    matchSimilarity = enrollMgr?.confirmedSimilarity() ?: -1f
+                    matchSimilarity = enrollMgr?.confirmedSimilarity() ?: -1f,
+                    // face-sdk 1.0.7：eye.dlc 17 点眼部 + 眼球转动中心几何视线。
+                    // JNI 每帧新建数组，可直接透传（渲染层只读）。
+                    gazeFallback = r.gazeFallback != 0,
+                    eyeLandmarks = r.eyeLandmarks,
+                    eyeLandmarksValid = r.eyeLandmarksValid,
+                    eyeIrisXY = r.eyeIrisXY,
+                    eyeIrisValid = r.eyeIrisValid,
+                    eyeIrisU = r.eyeIrisU,
+                    eyeIrisV = r.eyeIrisV,
+                    eyeTotalPitch = r.eyeTotalPitch,
+                    eyeAngleYaw = r.eyeAngleYaw,
+                    eyeAnglePitch = r.eyeAnglePitch,
+                    eyeAngleRoll = r.eyeAngleRoll,
+                    eyeGazeYaw = eyeGazeAngles.first,
+                    eyeGazePitch = eyeGazeAngles.second
                 )
             } else {
                 // 减少刷屏：无人脸仅在状态转换时打印一次（连续无人脸不刷）
@@ -714,6 +798,56 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             Log.e(TAG, "processFrame: failed", e)
             IFaceIDAlgorithm.FaceIDResult()
         }
+    }
+
+    /**
+     * 由每眼视线单位向量换算**视线角**（显示口径 Y+左 / P+抬头）。
+     *
+     * 数据源优先级：
+     * - `gazeWorldValid == 1`（外参标定后 cam_transform 生效）→ **车辆系**
+     *   `gazeWorldDir`（X右/Y前/Z上）：`yaw = atan2(vx, vy)`（右+，取负得左+）、
+     *   `pitch = asin(vz)`（抬头+）；
+     * - 否则回退相机系 `gazeCamDir`（x右/y下/z前）：`yaw = atan2(-gx, -gz)`（左+）、
+     *   `pitch = -asin(gy)`（低头+ → 取负为抬头+）。
+     *
+     * 无效眼（`eyeIrisValid` 位为 0，或向量退化为 0，如 -50° 哨兵兜底帧）
+     * 填 `NaN`，让渲染层画 N/A 而不是把 0° 当成"正前方"。
+     *
+     * @return first = yaw、second = pitch（均为长度 2，`[0]`=左眼、`[1]`=右眼）
+     */
+    private fun computeEyeGazeAngles(r: FaceResult): Pair<FloatArray, FloatArray> {
+        val yawAngles = floatArrayOf(Float.NaN, Float.NaN)
+        val pitchAngles = floatArrayOf(Float.NaN, Float.NaN)
+        val useVehicle = r.gazeWorldValid == 1
+        val directions = if (useVehicle) r.gazeWorldDir else r.gazeCamDir
+            ?: return Pair(yawAngles, pitchAngles)
+        for (eye in 0 until 2) {
+            if ((r.eyeIrisValid and (1 shl eye)) == 0) continue
+            val direction = directions.getOrNull(eye) ?: continue
+            if (direction.size < 3) continue
+            val norm = Math.sqrt(
+                (direction[0] * direction[0] + direction[1] * direction[1] +
+                    direction[2] * direction[2]).toDouble()
+            )
+            if (norm < 0.5) continue
+            val vx = direction[0] / norm
+            val vy = direction[1] / norm
+            val vz = direction[2] / norm
+            if (useVehicle) {
+                // 车辆系（X右/Y前/Z上）：yaw 右+ → 取负为左+；pitch 抬头+
+                yawAngles[eye] =
+                    -Math.toDegrees(Math.atan2(vx.toDouble(), vy.toDouble())).toFloat()
+                pitchAngles[eye] =
+                    Math.toDegrees(Math.asin(vz.toDouble().coerceIn(-1.0, 1.0))).toFloat()
+            } else {
+                // 相机系兜底（x右/y下/z前）
+                yawAngles[eye] =
+                    Math.toDegrees(Math.atan2(-vx.toDouble(), -vz.toDouble())).toFloat()
+                pitchAngles[eye] =
+                    -Math.toDegrees(Math.asin(vy.toDouble().coerceIn(-1.0, 1.0))).toFloat()
+            }
+        }
+        return Pair(yawAngles, pitchAngles)
     }
 
     /**
@@ -774,6 +908,286 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         mEyeMouthCalibrator.reset()
         mEyeWasOpen = true
         mEyeWasOpenLocal = true
+    }
+
+    // ============================================================
+    // 视线基准（base）标定：眼球转动中心几何视线
+    // ============================================================
+
+    override fun currentGazeBase(): GazeBaseCalibration? = mGazeBase
+
+    override fun cameraIntrinsic(): FloatArray? = mCameraIntrinsic?.copyOf()
+
+    override fun cameraDistortion(): FloatArray? = mCameraDistortion?.copyOf()
+
+    /**
+     * 读取并缓存相机内参/畸变（`loadZoneConfig` 之后调用，否则读到全 0）。
+     *
+     * 渲染层用它把 `eyeCenterCam`（mm）投影回原图，绘制单眼视线箭头。
+     */
+    private fun cacheCameraParams(sdk: FaceSDK) {
+        try {
+            val intrinsic = FloatArray(6)
+            if (sdk.getCameraIntrinsic(intrinsic)) {
+                mCameraIntrinsic = intrinsic
+            } else {
+                Log.w(TAG, "cacheCameraParams: getCameraIntrinsic failed")
+            }
+            val distortion = FloatArray(4)
+            if (sdk.getCameraDistortion(distortion)) {
+                mCameraDistortion = distortion
+            } else {
+                Log.w(TAG, "cacheCameraParams: getCameraDistortion failed (assume zero)")
+            }
+            Log.i(TAG, "cacheCameraParams: intrinsic=${mCameraIntrinsic?.contentToString()} " +
+                "distortion=${mCameraDistortion?.contentToString()}")
+        } catch (e: Throwable) {
+            Log.w(TAG, "cacheCameraParams: failed", e)
+        }
+    }
+
+    override fun isGazeBaseCapturing(): Boolean = mGazeBaseCapturing
+
+    override fun gazeBaseCandidateFrames(): Int = mGazeBaseCandidateFrames
+
+    override fun gazeBaseRejectReason(): String? = mGazeBaseRejectReason
+
+    /**
+     * 采集进度：延迟阶段为 0，窗口内按「候选帧数 / 目标帧数」与「耗时 / 窗口」取大者，
+     * 未在采集但已有基准时返回 1（UI 显示已完成）。
+     */
+    override fun gazeBaseProgress(): Float {
+        if (!mGazeBaseCapturing) return if (mGazeBase != null) 1f else 0f
+        val elapsed = SystemClock.elapsedRealtime() - mGazeBaseBeginMs - GAZE_BASE_START_DELAY_MS
+        if (elapsed <= 0L) return 0f
+        val byFrames = mGazeBaseCandidateFrames.toFloat() / GAZE_BASE_TARGET_FRAMES
+        val byTime = elapsed.toFloat() / GAZE_BASE_WINDOW_MS
+        return minOf(1f, maxOf(byFrames, byTime))
+    }
+
+    /**
+     * 开始采集视线基准（清空上一轮候选）。
+     *
+     * 调用后由算法线程在后续帧里收集候选：**两眼虹膜几何均可信**的帧才计入，
+     * 评分 = 有效眼数优先、头姿偏差（|yaw| + |pitch|）越小越好；采满
+     * [GAZE_BASE_TARGET_FRAMES] 帧或窗口 [GAZE_BASE_WINDOW_MS] 到期后自动完成。
+     */
+    override fun beginGazeBaseCapture() {
+        mGazeBaseBeginMs = SystemClock.elapsedRealtime()
+        mGazeBaseCandidateFrames = 0
+        mGazeBaseRejectReason = null
+        mGazeBestScore = -1f
+        mGazeBestFrame = null
+        mGazeBestWidth = 0
+        mGazeBestHeight = 0
+        mGazeBestIris = FloatArray(4)
+        mGazeBaseCapturing = true
+        Log.i(TAG, "beginGazeBaseCapture: delay=${GAZE_BASE_START_DELAY_MS}ms " +
+            "window=${GAZE_BASE_WINDOW_MS}ms target=${GAZE_BASE_TARGET_FRAMES}")
+    }
+
+    override fun cancelGazeBaseCapture() {
+        if (!mGazeBaseCapturing) return
+        mGazeBaseCapturing = false
+        mGazeBestFrame = null
+        mGazeBaseRejectReason = "已取消"
+        Log.i(TAG, "cancelGazeBaseCapture: cancelled")
+    }
+
+    /**
+     * 喂入一帧用于基准采集（仅在 [mGazeBaseCapturing] 时有效）。
+     *
+     * @param frameData 与推理同源的整帧 RGB888 像素（裁剪前，内参与标定文件一致）
+     * @param face      本帧第一张人脸结果；null = 该帧无人脸
+     */
+    private fun feedGazeBaseFrame(
+        frameData: ByteArray,
+        width: Int,
+        height: Int,
+        face: FaceResult?
+    ) {
+        if (!mGazeBaseCapturing) return
+
+        val elapsed = SystemClock.elapsedRealtime() - mGazeBaseBeginMs
+        if (elapsed < GAZE_BASE_START_DELAY_MS) return
+
+        if (face != null) {
+            val eyeMask = face.eyeIrisValid and 0x3
+            if (eyeMask != 0) {
+                mGazeBaseCandidateFrames++
+                // 有效眼数优先（双眼 > 单眼），同档位下头姿越正越好
+                val posePenalty = Math.abs(face.headYaw) + Math.abs(face.headPitch)
+                val score = eyeMask * 1000f - posePenalty
+                if (score > mGazeBestScore) {
+                    mGazeBestScore = score
+                    mGazeBestFrame = frameData.copyOf()
+                    mGazeBestWidth = width
+                    mGazeBestHeight = height
+                    val irises = face.eyeIrisXY
+                    mGazeBestIris = FloatArray(4)
+                    for (eye in 0 until 2) {
+                        val xy = irises?.getOrNull(eye)
+                        if (xy != null && xy.size >= 2) {
+                            mGazeBestIris[eye * 2] = xy[0]
+                            mGazeBestIris[eye * 2 + 1] = xy[1]
+                        }
+                    }
+                }
+            }
+        }
+
+        val windowExpired = elapsed >= GAZE_BASE_START_DELAY_MS + GAZE_BASE_WINDOW_MS
+        if (mGazeBaseCandidateFrames >= GAZE_BASE_TARGET_FRAMES || windowExpired) {
+            finishGazeBaseCapture()
+        }
+    }
+
+    /**
+     * 结束采集：用最优候选帧调 SDK 标定转动中心，成功后落盘（帧 + 元信息）并回调。
+     *
+     * 失败时不覆盖已有基准，只记录原因供 UI 提示（可重试）。
+     */
+    private fun finishGazeBaseCapture() {
+        mGazeBaseCapturing = false
+
+        val sdk = mFaceSDK
+        val frameBytes = mGazeBestFrame
+        val width = mGazeBestWidth
+        val height = mGazeBestHeight
+        val usedFrames = mGazeBaseCandidateFrames
+        mGazeBestFrame = null
+
+        if (sdk == null || frameBytes == null || width <= 0 || height <= 0) {
+            mGazeBaseRejectReason = "未采到两眼虹膜可信的正视帧"
+            Log.w(TAG, "finishGazeBaseCapture: no valid frame (candidates=$usedFrames)")
+            return
+        }
+
+        val calibration = runGazeBaseCalibration(
+            frame = GazeBaseStore.FrameData(frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB),
+            capturedAtMs = System.currentTimeMillis(),
+            leftIrisX = mGazeBestIris[0],
+            leftIrisY = mGazeBestIris[1],
+            rightIrisX = mGazeBestIris[2],
+            rightIrisY = mGazeBestIris[3],
+            frames = usedFrames
+        )
+        if (calibration == null) {
+            mGazeBaseRejectReason = "SDK 转动中心标定失败（虹膜/眼角不可用）"
+            Log.w(TAG, "finishGazeBaseCapture: sdk calibrate failed (candidates=$usedFrames)")
+            return
+        }
+        mGazeBase = calibration
+        mGazeBaseRejectReason = null
+
+        val context = mAppContext
+        if (context != null) {
+            val frameSaved = GazeBaseStore.saveFrame(
+                context, frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB
+            )
+            GazeBaseStore.saveMeta(context, calibration)
+            Log.i(TAG, "finishGazeBaseCapture: saved=$frameSaved $calibration")
+        } else {
+            Log.w(TAG, "finishGazeBaseCapture: no context, base not persisted")
+        }
+
+        onGazeBaseChanged?.invoke(calibration)
+        Log.i(TAG, "finishGazeBaseCapture: done candidates=$usedFrames $calibration")
+    }
+
+    /**
+     * 执行一次完整的基准标定（方案 A）：
+     *
+     * 1. **相机外参标定**（`calibrateCameraPose`）：该帧头系 ≡ 车辆系，
+     *    反解外参旋转基线；头中心射线与 X=[GAZE_BASE_TARGET_X_MM] 平面求交
+     *    得头真实位置；深度比值反解有效外眼角距 E。标定后 SDK 的车辆系输出
+     *    （headDir/gazeWorld）以该帧为 0 点——**无需再做基准减法**。
+     * 2. **转动中心标定**（`calibrateGazeCenter`）：几何视线模型的球心。
+     *
+     * @return 标定结果；SDK 标定失败时为 null
+     */
+    private fun runGazeBaseCalibration(
+        frame: GazeBaseStore.FrameData,
+        capturedAtMs: Long,
+        leftIrisX: Float,
+        leftIrisY: Float,
+        rightIrisX: Float,
+        rightIrisY: Float,
+        frames: Int
+    ): GazeBaseCalibration? {
+        val sdk = mFaceSDK ?: return null
+        val image = FaceImage(frame.data, frame.width, frame.height, frame.stride, frame.format)
+
+        // 1. 相机外参姿态基线 + 有效外眼角距（头正视假设，X=365mm 约束）
+        val poseOk = try {
+            sdk.calibrateCameraPose(image, GAZE_BASE_TARGET_X_MM)
+        } catch (e: Throwable) {
+            Log.e(TAG, "runGazeBaseCalibration: calibrateCameraPose threw", e)
+            false
+        }
+        if (!poseOk) {
+            Log.w(TAG, "runGazeBaseCalibration: camera pose calibrate failed, " +
+                "vehicle-frame angles keep old extrinsic")
+        }
+
+        // 2. 眼球转动中心（几何视线模型）
+        val calibrated = try {
+            sdk.calibrateGazeCenter(image, GAZE_BASE_CALIB_REPEAT)
+        } catch (e: Throwable) {
+            Log.e(TAG, "runGazeBaseCalibration: calibrateGazeCenter threw", e)
+            false
+        }
+        if (!calibrated) return null
+
+        return GazeBaseCalibration(
+            capturedAtMs = capturedAtMs,
+            frameWidth = frame.width,
+            frameHeight = frame.height,
+            frameStride = frame.stride,
+            frameFormat = frame.format,
+            leftIrisX = leftIrisX,
+            leftIrisY = leftIrisY,
+            rightIrisX = rightIrisX,
+            rightIrisY = rightIrisY,
+            frames = frames
+        )
+    }
+
+    /**
+     * 启动时恢复上次保存的基准：把持久化的标定帧重新喂给 SDK 标定。
+     *
+     * 必须在 `loadZoneConfig` 之后调用（标定依赖内参）；文件缺失或标定失败时
+     * 保持未标定状态（SDK 走标定前的视线通道），不影响其它功能。
+     */
+    private fun restoreGazeBase(context: Context?) {
+        val sdk = mFaceSDK
+        if (sdk == null || context == null) {
+            Log.i(TAG, "restoreGazeBase: skip (sdk=$sdk context=${context != null})")
+            return
+        }
+        val frame = GazeBaseStore.loadFrame(context)
+        if (frame == null) {
+            Log.i(TAG, "restoreGazeBase: no saved base frame")
+            return
+        }
+        val meta = GazeBaseStore.loadMeta(context)
+        val calibration = runGazeBaseCalibration(
+            frame = frame,
+            capturedAtMs = meta?.capturedAtMs ?: System.currentTimeMillis(),
+            leftIrisX = meta?.leftIrisX ?: 0f,
+            leftIrisY = meta?.leftIrisY ?: 0f,
+            rightIrisX = meta?.rightIrisX ?: 0f,
+            rightIrisY = meta?.rightIrisY ?: 0f,
+            frames = meta?.frames ?: 0
+        )
+        if (calibration == null) {
+            Log.w(TAG, "restoreGazeBase: re-calibration failed, keep uncalibrated")
+            return
+        }
+        mGazeBase = calibration
+        // 基准值（头姿/视线）随帧回读得到，回写元信息保证字段完整
+        GazeBaseStore.saveMeta(context, calibration)
+        Log.i(TAG, "restoreGazeBase: restored $mGazeBase")
     }
 
     // ============================================================
@@ -941,6 +1355,18 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         private const val DISTRACT_MS_MID_SPEED = 6000
         /** 车速 <20 km/h 或未知：GB/T 41797 头姿异常持续 3000ms。 */
         private const val DISTRACT_MS_LOW_SPEED = 3000
+
+        // ===== 视线基准（base）标定参数 =====
+        /** 点击「拍摄基准」后的前置延迟：给驾驶员摆正头部的时间（ms）。 */
+        private const val GAZE_BASE_START_DELAY_MS = 1000L
+        /** 采集窗口（延迟结束后持续收集候选帧的时长，ms）。 */
+        private const val GAZE_BASE_WINDOW_MS = 3000L
+        /** 采满多少候选帧就提前结束采集。 */
+        private const val GAZE_BASE_TARGET_FRAMES = 10
+        /** 同一标定帧的重复推理次数（SDK 侧累加平均，抑制单帧检测噪声）。 */
+        private const val GAZE_BASE_CALIB_REPEAT = 3
+        /** 标定时头中心的车辆系横坐标约束（mm，与分心点位 4/5 的 x=365 同源）。 */
+        private const val GAZE_BASE_TARGET_X_MM = 365f
 
         /** 眼睛滞回阈值：开合度 ≤ 此值判闭眼（与 FatigueRule.EYE_CLOSE_RATIO 一致）。 */
         private const val EYE_CLOSE_RATIO = 0.08f

@@ -51,6 +51,12 @@ class FusionMonitorActivity : AppCompatActivity() {
     private lateinit var mDistractionZone: TextView
     private lateinit var mBehaviorResult: TextView
 
+    /** 眼动融合视线（眼球转动中心几何视线：眼 17 点 + 头姿）。 */
+    private lateinit var mEyeGazeText: TextView
+
+    /** 眼基准状态：本页直接复用分心页标定结果，不重复采集。 */
+    private lateinit var mEyeBaseStateText: TextView
+
     // ===== 眼嘴双方案详细状态（与疲劳检测页一致） =====
     private lateinit var mSourceHint: TextView
     private lateinit var mSdkEye: TextView
@@ -100,6 +106,8 @@ class FusionMonitorActivity : AppCompatActivity() {
         mFatigueMouth = findViewById(R.id.tv_fatigue_mouth)
         mDistractionZone = findViewById(R.id.tv_distraction_zone)
         mBehaviorResult = findViewById(R.id.tv_behavior_result)
+        mEyeGazeText = findViewById(R.id.tv_gaze_eye)
+        mEyeBaseStateText = findViewById(R.id.tv_eye_base_state)
 
         mSourceHint = findViewById(R.id.tv_source_hint)
         mSdkEye = findViewById(R.id.tv_sdk_eye)
@@ -176,8 +184,15 @@ class FusionMonitorActivity : AppCompatActivity() {
             frame.acquire(algo.frameProcessor()) { mAlgorithmEnabled }
             mFrameSession = frame
 
-            // 渲染桥接（融合：仅 Y/P 两个头朝向罗盘）
+            // 渲染桥接（融合：仅 Y/P 两个头朝向罗盘 + 单眼几何视线箭头）
             mBridge = FaceOverlayBridge(findViewById(R.id.face_overlay))
+
+            // 3D→2D 投影参数（绘制「转动中心 → 虹膜 → 视线箭头」）
+            val overlayView = findViewById<com.skyworth.faceid.render.FaceOverlayView>(R.id.face_overlay)
+            overlayView.setProjection(
+                algo.algorithm().cameraIntrinsic(),
+                algo.algorithm().cameraDistortion()
+            )
 
             // 分心信号链路：与分心监测页保持完全一致（头姿射线判定，不用 SDK gazeDistracted）
             val hub = BusHub()
@@ -233,6 +248,7 @@ class FusionMonitorActivity : AppCompatActivity() {
                 mFatigueMouth.text = ""
                 mBehaviorResult.text = ""
                 mDistractionZone.text = ""
+                mEyeGazeText.text = ""
                 // 重置"仅变化刷新"的缓存，避免重检测到人脸但值相同时不刷新
                 mLastZone = -1
                 mLastBehaviorClass = -1
@@ -250,8 +266,62 @@ class FusionMonitorActivity : AppCompatActivity() {
         // 4. 分心面板（与分心监测页同源：头姿射线判定）
         updateDistractionPanel()
 
-        // 5. 行为结果（仅变化刷新）
+        // 5. 眼动融合视线 + 眼基准状态（基准由分心监测页拍摄，本页直接复用）
+        updateEyeGazePanel(result)
+
+        // 6. 行为结果（仅变化刷新）
         updateBehaviorPanel(result)
+    }
+
+    /**
+     * 眼动融合视线面板。
+     *
+     * `gazeYaw/gazePitch` 是 SDK 内「eye.dlc 17 点眼部 + 头姿」融合后的**相机系**
+     * 绝对视线角（pitch 正 = 低头）；标定眼球转动中心后为几何模型
+     * `normalize(虹膜中心 − 转动中心)` 的输出，`gazeFallback` 表示该帧眼部数据
+     * 不足、已退化为纯头姿。中性基准只在分心监测页拍摄一次，这里读共享实例。
+     */
+    private fun updateEyeGazePanel(result: IFaceIDAlgorithm.FaceIDResult) {
+        val channelText = if (result.gazeFallback) {
+            getString(R.string.fusion_gaze_fallback)
+        } else {
+            getString(R.string.fusion_gaze_eye_only)
+        }
+        // 车辆系融合视线（外参基线标定后以标定姿态为 0 点；NaN 时回退相机系值）
+        val gazeYaw = if (result.gazeVehicleYaw.isFinite()) {
+            result.gazeVehicleYaw
+        } else {
+            result.gazeYaw
+        }
+        val gazePitch = if (result.gazeVehiclePitch.isFinite()) {
+            result.gazeVehiclePitch
+        } else {
+            result.gazePitch
+        }
+        val gazeText = getString(
+            R.string.fusion_gaze_eye,
+            gazeYaw,
+            gazePitch,
+            channelText
+        )
+        if (mEyeGazeText.text?.toString() != gazeText) {
+            mEyeGazeText.text = gazeText
+        }
+
+        val base = mAlgoSession?.algorithm()?.currentGazeBase()
+        val scope = if (base?.eyeScope == "单眼") {
+            getString(R.string.fusion_eye_scope_single)
+        } else {
+            getString(R.string.fusion_eye_scope_dual)
+        }
+        val baseText = if (base == null) {
+            getString(R.string.fusion_eye_base_none)
+        } else {
+            getString(R.string.fusion_eye_base_ready, scope, base.frames)
+        }
+        if (mEyeBaseStateText.text?.toString() != baseText) {
+            mEyeBaseStateText.text = baseText
+        }
     }
 
     /** 人脸识别面板。 */
@@ -439,7 +509,7 @@ class FusionMonitorActivity : AppCompatActivity() {
     }
 
     companion object {
-        /** 融合监测 flag：一次推理获得识别/疲劳/分心/行为全部能力。 */
+        /** 融合监测 flag：一次推理获得识别/疲劳/分心/行为/眼动融合全部能力。 */
         private val FUSION_FLAG =
             atlas.face.sdk.FaceFlag.DETECTION or
             atlas.face.sdk.FaceFlag.RECOGNITION or
@@ -447,7 +517,8 @@ class FusionMonitorActivity : AppCompatActivity() {
             atlas.face.sdk.FaceFlag.HEADPOSE or
             atlas.face.sdk.FaceFlag.GAZE or
             atlas.face.sdk.FaceFlag.LANDMARK or
-            atlas.face.sdk.FaceFlag.BEHAVIOR
+            atlas.face.sdk.FaceFlag.BEHAVIOR or
+            atlas.face.sdk.FaceFlag.EYE_LANDMARK
 
         /** DMS zone 英文名（与 FaceOverlayView 对齐）。 */
         private val ZONE_NAMES = arrayOf(
