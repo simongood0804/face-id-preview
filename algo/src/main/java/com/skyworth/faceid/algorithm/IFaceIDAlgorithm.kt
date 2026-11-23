@@ -86,13 +86,13 @@ interface IFaceIDAlgorithm {
         val headPose6d: FloatArray? = null,
         /** 头部姿态有效性（AAR FaceResult.headValid，1=有效，0=无效）。 */
         val headValid: Int = 0,
-        /** 球面视线-偏航角（AAR FaceResult.sphereYaw，单位度）。 */
+        /** 球面视线-偏航角（旧 SDK 口径；SDK 2.1 起已移除，保留占位以兼容旧调用）。 */
         val sphereYaw: Float = 0f,
-        /** 球面视线-俯仰角（AAR FaceResult.spherePitch，单位度）。 */
+        /** 球面视线-俯仰角（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val spherePitch: Float = 0f,
-        /** 球面视线-3 区域命中标记（AAR FaceResult.area3Hit）。 */
+        /** 球面视线-3 区域命中标记（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val area3Hit: Float = 0f,
-        /** 球面视线-有效性（AAR FaceResult.sphereValid）。 */
+        /** 球面视线-有效性（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val sphereValid: Float = 0f,
         // ===== face-sdk 1.0.3 新增字段（当前仅透传备用，业务逻辑尚未消费）=====
         /**

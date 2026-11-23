@@ -91,9 +91,10 @@ val compileSdkVersion: Int by extra(31)
 val minSdkVersion: Int by extra(29)
 val targetSdkVersion: Int by extra(29)
 // face-sdk 本地 maven 仓库坐标版本（发布在 ~/.m2，坐标 atlas.sdk.face:face-sdk）
-// 1.0.9：新增 FaceSDK.calibrateCameraPose（基准帧反解外参姿态基线 + 外眼角距
-//         尺度），eye.dlc 路径补齐车辆系 gaze_world 输出；显示层切换车辆系角度。
-val faceSdkVersion: String by extra("1.0.9")
+// 1.1.x：结果协议重构为 TLV 字段流（FaceResult + 稳定字段 ID + CORE/STANDARD/DEBUG
+//         分层输出），标定状态支持 export/import JSON。
+// 1.1.1：SDK 导出 FaceProps.TIER_* 常量，新增 FaceResult.bytes()/eyePatch() 访问器。
+val faceSdkVersion: String by extra("1.1.1")
 val aosp_car_lib: String by extra("com.android.car:lib")
 val aosp_car_lib_version: String by extra("1.0.6")
 val aosp_framework: String by extra("com.android:framework")

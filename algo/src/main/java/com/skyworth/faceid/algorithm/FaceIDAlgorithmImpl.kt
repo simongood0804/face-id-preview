@@ -56,9 +56,6 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** AAR FaceSDK 实例，替代旧 mNativeHandle。 */
     private var mFaceSDK: FaceSDK? = null
 
-    /** AAR FaceResult 缓存数组（避免每帧 new 对象）。 */
-    private val mAARResults = arrayOfNulls<FaceResult>(MAX_FACES)
-
     /** 裁剪偏移（FrameProcessor 在 processFrame 前通过 [setCropOffset] 设置）。 */
     @Volatile var mCropOffsetX: Int = 0
     @Volatile var mCropOffsetY: Int = 0
@@ -319,6 +316,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** 采集窗口内两眼几何可信的候选帧数。 */
     private var mGazeBaseCandidateFrames = 0
 
+    /** 最近一次标定导出的 JSON（SDK 2.1 `exportGazeCalibJson`，持久化用）。 */
+    private var mLastGazeCalibJson: String? = null
+
     /** 最近一次采集失败原因（UI 提示用，成功后清空）。 */
     @Volatile
     private var mGazeBaseRejectReason: String? = null
@@ -354,12 +354,6 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
     /** [GAZE-DIAG] 诊断日志节流计数器（约每 30 帧一条）。 */
     private var mGazeDiagCounter = 0
-
-    init {
-        for (i in 0 until MAX_FACES) {
-            mAARResults[i] = FaceResult()
-        }
-    }
 
     /**
      * 设置录入管理器（在 [initialize] 之后调用）。
@@ -473,6 +467,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             val flag = config[KEY_FACE_FLAG] as? Int ?: FaceFlag.ALL
             sdk.configure(flag)
             mCurrentFlag = flag
+
+            // 4.1 输出层级：默认 CORE|STANDARD；本 App 需要 DEBUG 层
+            //     （17 点眼部地标、每眼车辆系视线 gaze.world、eye_center_world 等）
+            //     注：SDK 2.1 的 FaceProps 尚未生成 TIER 常量，这里按 FaceOutputTier 位定义。
+            val tierOk = sdk.setOutputTier(OUTPUT_TIER_APP)
+            Log.i(TAG, "initialize: setOutputTier(0x${OUTPUT_TIER_APP.toString(16)})=$tierOk")
             val t3 = System.currentTimeMillis()
             Log.i(TAG, "initialize: configure($flag) took=${t3 - t2}ms")
 
@@ -521,73 +521,53 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             // FrameProcessor 已裁剪并转为 RGB888
             val image = FaceImage(frameData, width, height, 0, FaceImage.FACE_FMT_RGB)
 
-            val n = sdk.infer(image, mAARResults, MAX_FACES)
+            // SDK 2.x：整帧一次返回字段流结果（FaceResult），按 faceIndex 取每张脸
+            val faceResult = sdk.infer(image)
+            val n = faceResult.faceCount
 
-            if (n < 0) {
-                Log.e(TAG, "processFrame: infer error=$n")
-                return IFaceIDAlgorithm.FaceIDResult()
-            }
-
-            // 将检测结果坐标从裁剪空间修正回原图空间
-            if ((mCropOffsetX != 0 || mCropOffsetY != 0) && n > 0 && n <= MAX_FACES) {
-                for (i in 0 until n) {
-                    val r = mAARResults[i] ?: continue
-                    if (r.box != null && r.box.size >= 4) {
-                        val b = r.box
-                        r.box = floatArrayOf(b[0] + mCropOffsetX, b[1] + mCropOffsetY,
-                                             b[2] + mCropOffsetX, b[3] + mCropOffsetY)
-                    }
-                    // 5 关键点
-                    if (r.keypoints != null) {
-                        val kp = r.keypoints
-                        for (p in 0 until 5) {
-                            kp[p] = floatArrayOf(kp[p][0] + mCropOffsetX, kp[p][1] + mCropOffsetY)
-                        }
-                    }
-                    // 68 密集地标
-                    if (r.facialPoints != null) {
-                        val lm = r.facialPoints
-                        for (p in 0 until 68) {
-                            lm[p] = floatArrayOf(lm[p][0] + mCropOffsetX, lm[p][1] + mCropOffsetY)
-                        }
-                    }
-                }
-            }
+            // 第 0 张脸的检测框（SDK 返回拷贝，裁剪偏移直接在这里折算）
+            val rawBox = faceResult.box(0)
+            val box = if (rawBox != null && rawBox.size >= 4) {
+                floatArrayOf(
+                    rawBox[0] + mCropOffsetX, rawBox[1] + mCropOffsetY,
+                    rawBox[2] + mCropOffsetX, rawBox[3] + mCropOffsetY
+                )
+            } else null
 
             // 视线基准采集：在算法线程内串行评估候选帧（两眼几何可信 + 头姿最正者胜出）
             feedGazeBaseFrame(frameData, width, height,
-                if (n > 0 && n <= MAX_FACES) mAARResults[0] else null)
+                if (n > 0) faceResult else null)
 
-            if (n > 0 && n <= MAX_FACES) {
-                val r = mAARResults[0]!!
-
-                val faceRect = RectF(r.box[0], r.box[1], r.box[2], r.box[3])
-                val confidence = r.score.coerceIn(0f, 1f)
+            if (n > 0 && box != null && box.size >= 4) {
+                val faceRect = RectF(box[0], box[1], box[2], box[3])
+                val confidence = faceResult.score(0).coerceIn(0f, 1f)
+                val liveness = faceResult.liveness()?.getOrNull(0) ?: -1f
+                val faceFlags = faceResult.faceFlags()?.getOrNull(0) ?: 0
+                val emb = faceResult.embedding(0)
 
                 var faceId = "detected"
                 var isNewEnroll = false
                 var enrollmentReady = false
                 val enrollMgr = mEnrollmentManager
-                val emb = r.embedding
-                val faceSize = maxOf(r.box[2] - r.box[0], r.box[3] - r.box[1])
+                val faceSize = maxOf(box[2] - box[0], box[3] - box[1])
                 if (enrollMgr != null && emb != null && emb.size == 512 &&
                         faceSize >= MIN_FACE_SIZE) {
                     if (enrollMgr.isEnrolling) {
                         // FACEP-012：手动录入模式——采集稳定帧，成功后置可命名标记
-                        if (enrollMgr.onEnrollmentFrame(emb, r.score)) {
+                        if (enrollMgr.onEnrollmentFrame(emb, confidence)) {
                             enrollmentReady = true
                         }
                         faceId = "enrolling"
                     } else {
                         // FACEP-012：recognize 仅匹配，未命中（库外人脸）→ 显示"未录入人脸"
-                        val result = enrollMgr.recognize(emb, r.score, r.liveness)
-                        faceId = result.name ?: "unregistered"
-                        isNewEnroll = result.isNewEnroll
+                        val recognized = enrollMgr.recognize(emb, confidence, liveness)
+                        faceId = recognized.name ?: "unregistered"
+                        isNewEnroll = recognized.isNewEnroll
                     }
                 } else {
                     faceId = when {
-                        r.liveness < 0f -> "detected"
-                        r.liveness > 0.5f -> "detected"
+                        liveness < 0f -> "detected"
+                        liveness > 0.5f -> "detected"
                         else -> "spoof"
                     }
                 }
@@ -600,33 +580,23 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                             if (isNewEnroll) " [NEW]" else "")
                 }
 
-                // 转换 5 关键点（float[5][2] → List<PointF>）
-                val kpsList = r.keypoints?.let { arr ->
-                    if (arr.size >= 5) {
-                        (0 until 5).map { PointF(arr[it][0], arr[it][1]) }
-                    } else null
+                // 5 关键点 / 68 地标：SDK 2.x 返回扁平数组（10 / 136 个 float）
+                val kpsFlat = faceResult.keypoints(0)
+                val lmFlat = faceResult.landmarks(0)
+                if (mCropOffsetX != 0 || mCropOffsetY != 0) {
+                    applyCropOffset(kpsFlat, mCropOffsetX, mCropOffsetY)
+                    applyCropOffset(lmFlat, mCropOffsetX, mCropOffsetY)
                 }
-
-                // 转换 68 密集地标（float[68][2] → List<PointF>）
-                val lmList = r.facialPoints?.let { arr ->
-                    if (arr.size >= 68) {
-                        (0 until 68).map { PointF(arr[it][0], arr[it][1]) }
-                    } else null
+                val kpsList = kpsFlat?.takeIf { it.size >= 10 }?.let { arr ->
+                    (0 until 5).map { PointF(arr[it * 2], arr[it * 2 + 1]) }
+                }
+                val lmList = lmFlat?.takeIf { it.size >= 136 }?.let { arr ->
+                    (0 until 68).map { PointF(arr[it * 2], arr[it * 2 + 1]) }
                 }
 
                 // 眼睛睁闭 / 嘴巴开合判定（阶段四接入）：
-                // 68 点（Array<FloatArray>[68][2]）展平为 FloatArray(136) 供 Estimator 使用，
-                // 得到连续开合度后喂给状态防抖器，输出稳定基础状态。
-                val flatLandmarks: FloatArray? = r.facialPoints?.let { arr ->
-                    if (arr.size >= 68) {
-                        val flat = FloatArray(68 * 2)
-                        for (p in 0 until 68) {
-                            flat[p * 2] = arr[p][0]
-                            flat[p * 2 + 1] = arr[p][1]
-                        }
-                        flat
-                    } else null
-                }
+                // 68 点扁平数组（136 = 68×2）直接供 Estimator 使用。
+                val flatLandmarks: FloatArray? = lmFlat?.takeIf { it.size >= 136 }
                 val eyeEst = flatLandmarks?.let { mEyeMouthEstimator.estimate(it) }
                 // [EYE-CAL] 临时调试：输出每帧 aperture（睑距/脸宽）、EAR 与归一化开合度，用于重新标定阈值（采集后移除）
                 if (eyeEst != null) {
@@ -662,10 +632,10 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 // - 眼睛：behaviorDetClasses 中 OPEN_EYE/CLOSED_EYE 取置信度高者；
                 //   两类都没检到时维持上一状态，避免闪烁。
                 // - 嘴巴：SDK 直接给出 mouthOpen 布尔（阈值由 SDK 内部标定）。
-                val eyeVerdict = sdkEyeVerdict(r)
+                val eyeVerdict = sdkEyeVerdict(faceResult)
                 val eyeOpenSdk = eyeVerdict?.first ?: mEyeWasOpen
                 mEyeWasOpen = eyeOpenSdk
-                val mouthOpenSdk = r.mouthOpen > 0.5f
+                val mouthOpenSdk = (faceResult.mouthOpen()?.getOrNull(0) ?: 0) != 0
 
                 // ===== 按开关选择最终输出（algorithm_eye_mouth_source）=====
                 // sdk（默认）= 方案 B；local = 方案 A。两套状态各自独立维护，切换时不互相污染。
@@ -686,11 +656,25 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                             eyeEst?.ear ?: -1f, eyeEst?.mar ?: -1f) +
                         "sdkEyeScore(open=%.2f closed=%.2f) sdkMouthRatio=%.2f mode=%d detCnt=%d".format(
                             eyeVerdict?.second?.first ?: -1f, eyeVerdict?.second?.second ?: -1f,
-                            r.mouthOpenRatio, r.behaviorMode, r.behaviorDetCount))
+                            faceResult.mouthOpenRatio()?.getOrNull(0) ?: 0f,
+                            faceResult.behaviorMode(), faceResult.behaviorDetCount()))
 
                 // 每眼视线角（左下角 6 罗盘 / 左侧明细用；无效眼填 NaN）。
-                // 外参标定后 gaze_world 有效 → 车辆系角度（显示口径 Y+左/P+抬头）。
-                val eyeGazeAngles = computeEyeGazeAngles(r)
+                // 外参标定后 gaze.world 有效 → 车辆系角度（显示口径 Y+左/P+抬头）。
+                val eyeGazeAngles = computeEyeGazeAngles(faceResult)
+
+                // 行为检测（帧级，仅 DET 模式有值）
+                val detCount = faceResult.behaviorDetCount()
+                val detBoxesFlat = faceResult.behaviorDetBoxes()
+                val detBoxes = if (detCount > 0 && detBoxesFlat != null) {
+                    val count = minOf(detCount, detBoxesFlat.size / 4)
+                    Array(count) { index ->
+                        floatArrayOf(
+                            detBoxesFlat[index * 4], detBoxesFlat[index * 4 + 1],
+                            detBoxesFlat[index * 4 + 2], detBoxesFlat[index * 4 + 3]
+                        )
+                    }
+                } else null
 
                 IFaceIDAlgorithm.FaceIDResult(
                     faceId = faceId,
@@ -701,85 +685,86 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     enrollmentReady = enrollmentReady,
                     keypoints = kpsList,
                     landmarks = lmList,
-                    headposePitch = r.headPitch,
-                    headposeYaw = r.headYaw,
-                    headposeRoll = r.headRoll,
-                    gazeValid = r.gazeValid,
-                    gazeYaw = r.gazeYaw,
-                    gazePitch = r.gazePitch,
-                    gazeDistracted = r.gazeDistracted,
-                    gazeCalibrated = r.gazeCalibrated,
-                    distractionScore = r.distractionScore,
-                    distractionHpScore = r.distractionHpScore,
-                    distractionGazeScore = r.distractionGazeScore,
-                    zoneId = r.zoneId,
-                    zoneConfidence = r.zoneConfidence,
+                    headposePitch = faceResult.headPosePitch()?.getOrNull(0) ?: 0f,
+                    headposeYaw = faceResult.headPoseYaw()?.getOrNull(0) ?: 0f,
+                    headposeRoll = faceResult.headPoseRoll()?.getOrNull(0) ?: 0f,
+                    gazeValid = (faceResult.gazeValid()?.getOrNull(0) ?: 0).toFloat(),
+                    gazeYaw = faceResult.gazeCamYaw()?.getOrNull(0) ?: 0f,
+                    gazePitch = faceResult.gazeCamPitch()?.getOrNull(0) ?: 0f,
+                    gazeDistracted = (faceResult.gazeDistracted()?.getOrNull(0) ?: 0).toFloat(),
+                    // calib_state：0=未标定，非 0=已标定（沿用 gazeCalibrated 语义）
+                    gazeCalibrated = if ((faceResult.gazeCalibState()?.getOrNull(0) ?: 0) != 0) 1f else 0f,
+                    distractionScore = faceResult.dmsDistractionScore()?.getOrNull(0) ?: 0f,
+                    distractionHpScore = faceResult.dmsDistractionHpScore()?.getOrNull(0) ?: 0f,
+                    distractionGazeScore = faceResult.dmsDistractionGazeScore()?.getOrNull(0) ?: 0f,
+                    zoneId = (faceResult.dmsZoneId()?.getOrNull(0) ?: -1).toFloat(),
+                    zoneConfidence = faceResult.dmsZoneConfidence()?.getOrNull(0) ?: 0f,
                     eyeOpen = eyeOpen,
                     mouthOpen = mouthOpen,
                     // FACEP-015：透传连续开合度供疲劳判定（打哈欠/闭眼分级）
                     eyeOpenRatio = eyeOpenRatio,
                     mouthOpenRatio = mouthOpenRatio,
-                    // 透传 AAR FaceResult 补充返回值（活体/头姿/球面视线/视线关键点/头姿坐标系）
-                    liveness = r.liveness,
-                    flags = r.flags,
-                    headPose6d = r.headPose6d,
-                    headValid = r.headValid,
-                    sphereYaw = r.sphereYaw,
-                    spherePitch = r.spherePitch,
-                    area3Hit = r.area3Hit,
-                    sphereValid = r.sphereValid,
-                    // face-sdk 1.0.3 新增字段透传（视线方向/眼球中心/眼图/投影面部点）
-                    gazeCamDir = r.gazeCamDir,
+                    liveness = liveness,
+                    flags = faceFlags,
+                    headPose6d = faceResult.headPose6d(),
+                    headValid = faceResult.headValid()?.getOrNull(0) ?: 0,
+                    // 视线方向/眼中心（SDK 2.x 扁平数组 → 每眼向量）
+                    gazeCamDir = toVec3Array(faceResult.gazeCam()),
                     // 头朝向相对正视基准的偏差角（供俯视小罗盘绘制）
-                    headDeviation = buildHeadDeviation(r),
-                    gazeWorldDir = r.gazeWorldDir,
-                    gazeWorldValid = r.gazeWorldValid,
-                    eyeCenterCam = r.eyeCenterCam,
-                    eyeCenterWorld = r.eyeCenterWorld,
-                    eyePatch = r.eyePatch,
-                    eyePatchValid = r.eyePatchValid,
-                    facialPointsProj = r.facialPointsProj,
-                    facialPointsProjRoll = r.facialPointsProjRoll,
-                    headHcRot = r.headHcRot,
-                    headHcT = r.headHcT,
-                    headHwRot = r.headHwRot,
-                    headHwT = r.headHwT,
-                    // 车辆系头朝向（headDir 单位向量 + yaw/pitch 角，需 flags&HEADFRAME 且 headDirValid==1）
-                    headDir = r.headDir,
-                    headDirYaw = r.headDirYaw,
-                    headDirPitch = r.headDirPitch,
-                    headDirValid = r.headDirValid,
-                    // 行为监测（需 flags&BEHAVIOR）：行为类别 + 概率分布
-                    behaviorClass = r.behaviorClass,
-                    behaviorProbs = r.behaviorProbs,
-                    // face-sdk 1.0.6：YOLO11 四类检测结果（ROI_CLS 模式下 behaviorDetCount 为 0）
-                    behaviorDetBoxes = if (r.behaviorDetCount > 0) r.behaviorDetBoxes else null,
-                    behaviorDetScores = if (r.behaviorDetCount > 0) r.behaviorDetScores else null,
-                    behaviorDetClasses = if (r.behaviorDetCount > 0) r.behaviorDetClasses else null,
-                    behaviorDetCount = r.behaviorDetCount,
-                    behaviorMode = r.behaviorMode,
+                    headDeviation = buildHeadDeviation(faceResult),
+                    gazeWorldDir = toVec3Array(faceResult.gazeWorld()),
+                    gazeWorldValid = faceResult.gazeWorldValid()?.getOrNull(0) ?: 0,
+                    eyeCenterCam = toVec3Array(faceResult.eyeCenterCam()),
+                    eyeCenterWorld = toVec3Array(faceResult.eyeCenterWorld()),
+                    // SDK 2.1：eye patch 为 BYTES 字段（DEBUG 层），由 FaceResult.eyePatch(eye)
+                    // 按眼拆分；eye.dlc 链路通常不产出（valid 位为 0），渲染层自动跳过。
+                    eyePatch = toEyePatchArray(faceResult),
+                    eyePatchValid = faceResult.eyePatchValid()?.getOrNull(0) ?: 0,
+                    facialPointsProj = toPointArray(faceResult.landmarksProj()),
+                    facialPointsProjRoll = toPointArray(faceResult.landmarksProjRoll()),
+                    headHcRot = faceResult.headHcRot(),
+                    headHcT = faceResult.headHcT(),
+                    headHwRot = faceResult.headHwRot(),
+                    headHwT = faceResult.headHwT(),
+                    // 车辆系头朝向（SDK 2.x 拆成 head_dir_x/y/z + yaw/pitch）
+                    headDir = floatArrayOf(
+                        faceResult.headDirX()?.getOrNull(0) ?: 0f,
+                        faceResult.headDirY()?.getOrNull(0) ?: 0f,
+                        faceResult.headDirZ()?.getOrNull(0) ?: 0f
+                    ),
+                    headDirYaw = faceResult.headDirYaw()?.getOrNull(0) ?: 0f,
+                    headDirPitch = faceResult.headDirPitch()?.getOrNull(0) ?: 0f,
+                    headDirValid = (faceResult.headDirValid()?.getOrNull(0) ?: 0).toFloat(),
+                    // 行为监测：ROI 分类（class/probs）或全图检测（det*）
+                    behaviorClass = faceResult.behaviorClass(0).toFloat(),
+                    behaviorProbs = faceResult.behaviorProbs(0),
+                    behaviorDetBoxes = detBoxes,
+                    behaviorDetScores = if (detCount > 0) faceResult.behaviorDetScores() else null,
+                    behaviorDetClasses = if (detCount > 0) faceResult.behaviorDetClasses() else null,
+                    behaviorDetCount = detCount,
+                    behaviorMode = faceResult.behaviorMode(),
                     // 双方案对比（临时字段，用于实测比较准确率，确认后可移除）
                     eyeOpenLocal = eyeOpenLocal,
                     mouthOpenLocal = mouthOpenLocal,
                     eyeMouthLocalValid = validEst != null,
                     eyeOpenScore = eyeVerdict?.second?.first ?: -1f,
                     eyeClosedScore = eyeVerdict?.second?.second ?: -1f,
-                    mouthOpenRatioSdk = r.mouthOpenRatio,
+                    mouthOpenRatioSdk = faceResult.mouthOpenRatio()?.getOrNull(0) ?: 0f,
                     // 已确认身份的相似度（与显示姓名同源；无确认身份时为 -1）
                     matchSimilarity = enrollMgr?.confirmedSimilarity() ?: -1f,
-                    // face-sdk 1.0.7：eye.dlc 17 点眼部 + 眼球转动中心几何视线。
-                    // JNI 每帧新建数组，可直接透传（渲染层只读）。
-                    gazeFallback = r.gazeFallback != 0,
-                    eyeLandmarks = r.eyeLandmarks,
-                    eyeLandmarksValid = r.eyeLandmarksValid,
-                    eyeIrisXY = r.eyeIrisXY,
-                    eyeIrisValid = r.eyeIrisValid,
-                    eyeIrisU = r.eyeIrisU,
-                    eyeIrisV = r.eyeIrisV,
-                    eyeTotalPitch = r.eyeTotalPitch,
-                    eyeAngleYaw = r.eyeAngleYaw,
-                    eyeAnglePitch = r.eyeAnglePitch,
-                    eyeAngleRoll = r.eyeAngleRoll,
+                    // eye.dlc 17 点眼部 + 转动中心几何视线（SDK 2.x 扁平数组）
+                    gazeFallback = (faceResult.gazeFallback()?.getOrNull(0) ?: 0) != 0,
+                    eyeLandmarks = toEyeLandmarkArray(faceResult.eyeLandmarks()),
+                    eyeLandmarksValid = faceResult.eyeLandmarksValid()?.getOrNull(0) ?: 0,
+                    eyeIrisXY = toPointArray(faceResult.eyeIrisXY()),
+                    eyeIrisValid = faceResult.eyeIrisValid()?.getOrNull(0) ?: 0,
+                    // SDK 2.1 已移除归一化偏移通道（eye_iris_u/v），保留字段占位
+                    eyeIrisU = null,
+                    eyeIrisV = null,
+                    eyeTotalPitch = faceResult.eyeTotalPitch(),
+                    eyeAngleYaw = faceResult.eyeAngleYaw(),
+                    eyeAnglePitch = faceResult.eyeAnglePitch(),
+                    eyeAngleRoll = faceResult.eyeAngleRoll(),
                     eyeGazeYaw = eyeGazeAngles.first,
                     eyeGazePitch = eyeGazeAngles.second
                 )
@@ -818,11 +803,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     private fun computeEyeGazeAngles(r: FaceResult): Pair<FloatArray, FloatArray> {
         val yawAngles = floatArrayOf(Float.NaN, Float.NaN)
         val pitchAngles = floatArrayOf(Float.NaN, Float.NaN)
-        val useVehicle = r.gazeWorldValid == 1
-        val directions = if (useVehicle) r.gazeWorldDir else r.gazeCamDir
+        val useVehicle = (r.gazeWorldValid()?.getOrNull(0) ?: 0) == 1
+        val directions = toVec3Array(if (useVehicle) r.gazeWorld() else r.gazeCam())
             ?: return Pair(yawAngles, pitchAngles)
+        val irisValid = r.eyeIrisValid()?.getOrNull(0) ?: 0
         for (eye in 0 until 2) {
-            if ((r.eyeIrisValid and (1 shl eye)) == 0) continue
+            if ((irisValid and (1 shl eye)) == 0) continue
             val direction = directions.getOrNull(eye) ?: continue
             if (direction.size < 3) continue
             val norm = Math.sqrt(
@@ -850,6 +836,66 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         return Pair(yawAngles, pitchAngles)
     }
 
+    /** 扁平坐标数组按裁剪偏移原地修正（[x,y] 成对）。 */
+    private fun applyCropOffset(flat: FloatArray?, dx: Int, dy: Int) {
+        if (flat == null || (dx == 0 && dy == 0)) return
+        var index = 0
+        while (index + 1 < flat.size) {
+            flat[index] = flat[index] + dx
+            flat[index + 1] = flat[index + 1] + dy
+            index += 2
+        }
+    }
+
+    /** 扁平 `[x,y] * n` → 点位数组（SDK 2.x 地标/投影点均为扁平数组）。 */
+    private fun toPointArray(flat: FloatArray?): Array<FloatArray>? {
+        if (flat == null || flat.size < 2) return null
+        val count = flat.size / 2
+        return Array(count) { index ->
+            floatArrayOf(flat[index * 2], flat[index * 2 + 1])
+        }
+    }
+
+    /**
+     * 两眼 MPIIGaze 归一化眼图（每眼 36×60 灰度）。
+     *
+     * SDK 2.1 的 `debug.eye_patch` 是 BYTES 字段，Java 侧由
+     * [FaceResult.eyePatch] 按眼拆分；该字段只在 DEBUG 层且模型产出时才存在，
+     * 缺失时返回 null（渲染层据此不画）。
+     */
+    private fun toEyePatchArray(r: FaceResult): Array<ByteArray>? {
+        val left = try {
+            r.eyePatch(0)
+        } catch (e: Throwable) {
+            null
+        } ?: return null
+        val right = try {
+            r.eyePatch(1)
+        } catch (e: Throwable) {
+            null
+        }
+        return arrayOf(left, right ?: ByteArray(left.size))
+    }
+
+    /** 扁平 `[x,y,z] * 2`（每眼一个向量）→ 每眼向量数组。 */
+    private fun toVec3Array(flat: FloatArray?): Array<FloatArray>? {
+        if (flat == null || flat.size < 6) return null
+        return Array(2) { eye ->
+            floatArrayOf(flat[eye * 3], flat[eye * 3 + 1], flat[eye * 3 + 2])
+        }
+    }
+
+    /** 扁平 17 点眼部地标（每眼 34 个 float）→ `[2][17][2]`。 */
+    private fun toEyeLandmarkArray(flat: FloatArray?): Array<Array<FloatArray>>? {
+        if (flat == null || flat.size < 2 * 34) return null
+        return Array(2) { eye ->
+            Array(17) { point ->
+                val base = eye * 34 + point * 2
+                floatArrayOf(flat[base], flat[base + 1])
+            }
+        }
+    }
+
     /**
      * 从 face-sdk 1.0.6 的行为检测结果中解析"眼睛是否睁开"。
      *
@@ -866,9 +912,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * 供双方案对比日志使用。返回 null 表示该帧未检出眼部目标。
      */
     private fun sdkEyeVerdict(r: FaceResult): Pair<Boolean, Pair<Float, Float>>? {
-        val classes = r.behaviorDetClasses ?: return null
-        val scores = r.behaviorDetScores ?: return null
-        val count = minOf(r.behaviorDetCount, classes.size, scores.size)
+        val classes = r.behaviorDetClasses() ?: return null
+        val scores = r.behaviorDetScores() ?: return null
+        val count = minOf(r.behaviorDetCount(), classes.size, scores.size)
         if (count <= 0) return null
         var bestOpenScore = -1f
         var bestClosedScore = -1f
@@ -1012,18 +1058,20 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         if (elapsed < GAZE_BASE_START_DELAY_MS) return
 
         if (face != null) {
-            val eyeMask = face.eyeIrisValid and 0x3
+            val eyeMask = (face.eyeIrisValid()?.getOrNull(0) ?: 0) and 0x3
             if (eyeMask != 0) {
                 mGazeBaseCandidateFrames++
                 // 有效眼数优先（双眼 > 单眼），同档位下头姿越正越好
-                val posePenalty = Math.abs(face.headYaw) + Math.abs(face.headPitch)
+                val headYaw = face.headPoseYaw()?.getOrNull(0) ?: 0f
+                val headPitch = face.headPosePitch()?.getOrNull(0) ?: 0f
+                val posePenalty = Math.abs(headYaw) + Math.abs(headPitch)
                 val score = eyeMask * 1000f - posePenalty
                 if (score > mGazeBestScore) {
                     mGazeBestScore = score
                     mGazeBestFrame = frameData.copyOf()
                     mGazeBestWidth = width
                     mGazeBestHeight = height
-                    val irises = face.eyeIrisXY
+                    val irises = toPointArray(face.eyeIrisXY())
                     mGazeBestIris = FloatArray(4)
                     for (eye in 0 until 2) {
                         val xy = irises?.getOrNull(eye)
@@ -1064,31 +1112,30 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         }
 
         val calibration = runGazeBaseCalibration(
-            frame = GazeBaseStore.FrameData(frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB),
-            capturedAtMs = System.currentTimeMillis(),
-            leftIrisX = mGazeBestIris[0],
-            leftIrisY = mGazeBestIris[1],
-            rightIrisX = mGazeBestIris[2],
-            rightIrisY = mGazeBestIris[3],
-            frames = usedFrames
+            frameBytes = frameBytes,
+            width = width,
+            height = height,
+            frames = usedFrames,
+            bestIris = mGazeBestIris
         )
         if (calibration == null) {
-            mGazeBaseRejectReason = "SDK 转动中心标定失败（虹膜/眼角不可用）"
+            mGazeBaseRejectReason = "SDK 标定失败（外参基线/虹膜几何不可用）"
             Log.w(TAG, "finishGazeBaseCapture: sdk calibrate failed (candidates=$usedFrames)")
             return
         }
         mGazeBase = calibration
         mGazeBaseRejectReason = null
 
+        // SDK 2.1：整套标定状态可导出为 JSON（外参基线 + 转动中心 + 眼角距尺度），
+        // 直接落盘即可，不再需要保存基准帧并回放重标。
         val context = mAppContext
-        if (context != null) {
-            val frameSaved = GazeBaseStore.saveFrame(
-                context, frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB
-            )
+        val calibJson = mLastGazeCalibJson
+        if (context != null && !calibJson.isNullOrBlank()) {
+            val saved = GazeBaseStore.saveCalibJson(context, calibJson)
             GazeBaseStore.saveMeta(context, calibration)
-            Log.i(TAG, "finishGazeBaseCapture: saved=$frameSaved $calibration")
+            Log.i(TAG, "finishGazeBaseCapture: saved json=$saved $calibration")
         } else {
-            Log.w(TAG, "finishGazeBaseCapture: no context, base not persisted")
+            Log.w(TAG, "finishGazeBaseCapture: no calib json/context, not persisted")
         }
 
         onGazeBaseChanged?.invoke(calibration)
@@ -1101,22 +1148,22 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * 1. **相机外参标定**（`calibrateCameraPose`）：该帧头系 ≡ 车辆系，
      *    反解外参旋转基线；头中心射线与 X=[GAZE_BASE_TARGET_X_MM] 平面求交
      *    得头真实位置；深度比值反解有效外眼角距 E。标定后 SDK 的车辆系输出
-     *    （headDir/gazeWorld）以该帧为 0 点——**无需再做基准减法**。
+     *    （headDir/gaze.world）以该帧为 0 点——**无需再做基准减法**。
      * 2. **转动中心标定**（`calibrateGazeCenter`）：几何视线模型的球心。
+     * 3. **导出标定 JSON**（`exportGazeCalibJson`）：供 App 持久化、下次启动
+     *    `importGazeCalibJson` 直接恢复（SDK 2.1 设计）。
      *
      * @return 标定结果；SDK 标定失败时为 null
      */
     private fun runGazeBaseCalibration(
-        frame: GazeBaseStore.FrameData,
-        capturedAtMs: Long,
-        leftIrisX: Float,
-        leftIrisY: Float,
-        rightIrisX: Float,
-        rightIrisY: Float,
-        frames: Int
+        frameBytes: ByteArray,
+        width: Int,
+        height: Int,
+        frames: Int,
+        bestIris: FloatArray
     ): GazeBaseCalibration? {
         val sdk = mFaceSDK ?: return null
-        val image = FaceImage(frame.data, frame.width, frame.height, frame.stride, frame.format)
+        val image = FaceImage(frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB)
 
         // 1. 相机外参姿态基线 + 有效外眼角距（头正视假设，X=365mm 约束）
         val poseOk = try {
@@ -1139,25 +1186,33 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         }
         if (!calibrated) return null
 
+        // 3. 导出标定状态（持久化由调用方完成）
+        mLastGazeCalibJson = try {
+            sdk.exportGazeCalibJson()
+        } catch (e: Throwable) {
+            Log.e(TAG, "runGazeBaseCalibration: exportGazeCalibJson threw", e)
+            null
+        }
+
         return GazeBaseCalibration(
-            capturedAtMs = capturedAtMs,
-            frameWidth = frame.width,
-            frameHeight = frame.height,
-            frameStride = frame.stride,
-            frameFormat = frame.format,
-            leftIrisX = leftIrisX,
-            leftIrisY = leftIrisY,
-            rightIrisX = rightIrisX,
-            rightIrisY = rightIrisY,
+            capturedAtMs = System.currentTimeMillis(),
+            frameWidth = width,
+            frameHeight = height,
+            frameStride = 0,
+            frameFormat = FaceImage.FACE_FMT_RGB,
+            leftIrisX = bestIris.getOrElse(0) { 0f },
+            leftIrisY = bestIris.getOrElse(1) { 0f },
+            rightIrisX = bestIris.getOrElse(2) { 0f },
+            rightIrisY = bestIris.getOrElse(3) { 0f },
             frames = frames
         )
     }
 
     /**
-     * 启动时恢复上次保存的基准：把持久化的标定帧重新喂给 SDK 标定。
+     * 启动时恢复标定：`importGazeCalibJson` 回灌上次导出的标定 JSON。
      *
-     * 必须在 `loadZoneConfig` 之后调用（标定依赖内参）；文件缺失或标定失败时
-     * 保持未标定状态（SDK 走标定前的视线通道），不影响其它功能。
+     * 必须在 `loadZoneConfig` 之后调用（标定依赖内参/外参）；文件缺失或导入失败时
+     * 保持未标定状态（SDK 输出 -50° 哨兵视线），不影响其它功能。
      */
     private fun restoreGazeBase(context: Context?) {
         val sdk = mFaceSDK
@@ -1165,29 +1220,32 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             Log.i(TAG, "restoreGazeBase: skip (sdk=$sdk context=${context != null})")
             return
         }
-        val frame = GazeBaseStore.loadFrame(context)
-        if (frame == null) {
-            Log.i(TAG, "restoreGazeBase: no saved base frame")
+        // 迁移：删除旧方案（持久化基准帧回放重标）留下的数 MB 帧文件
+        GazeBaseStore.clearLegacyFrame(context)
+
+        val calibJson = GazeBaseStore.loadCalibJson(context)
+        if (calibJson.isNullOrBlank()) {
+            Log.i(TAG, "restoreGazeBase: no saved calibration json")
             return
         }
-        val meta = GazeBaseStore.loadMeta(context)
-        val calibration = runGazeBaseCalibration(
-            frame = frame,
-            capturedAtMs = meta?.capturedAtMs ?: System.currentTimeMillis(),
-            leftIrisX = meta?.leftIrisX ?: 0f,
-            leftIrisY = meta?.leftIrisY ?: 0f,
-            rightIrisX = meta?.rightIrisX ?: 0f,
-            rightIrisY = meta?.rightIrisY ?: 0f,
-            frames = meta?.frames ?: 0
+        val imported = try {
+            sdk.importGazeCalibJson(calibJson)
+        } catch (e: Throwable) {
+            Log.e(TAG, "restoreGazeBase: importGazeCalibJson threw", e)
+            false
+        }
+        if (!imported) {
+            Log.w(TAG, "restoreGazeBase: import failed, keep uncalibrated")
+            return
+        }
+        mGazeBase = GazeBaseStore.loadMeta(context) ?: GazeBaseCalibration(
+            capturedAtMs = System.currentTimeMillis(),
+            frameWidth = 0,
+            frameHeight = 0,
+            frameStride = 0,
+            frameFormat = 0
         )
-        if (calibration == null) {
-            Log.w(TAG, "restoreGazeBase: re-calibration failed, keep uncalibrated")
-            return
-        }
-        mGazeBase = calibration
-        // 基准值（头姿/视线）随帧回读得到，回写元信息保证字段完整
-        GazeBaseStore.saveMeta(context, calibration)
-        Log.i(TAG, "restoreGazeBase: restored $mGazeBase")
+        Log.i(TAG, "restoreGazeBase: imported calibration $mGazeBase")
     }
 
     // ============================================================
@@ -1329,9 +1387,17 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     // ============================================================
 
     companion object {
-        private const val MAX_FACES = 10
         private const val DEFAULT_MODEL_DIR = "/data/faceid/models"
         private const val MODEL_ASSET_PATH = "models"
+
+        // ── SDK 2.1 输出层级 ──────────────────────────────────────────────
+        // 本 App 需要 DEBUG 层：17 点眼部地标、每眼车辆系视线 gaze.world、
+        // eye_center_world、eye_total_pitch 等诊断字段。
+        // 取值直接用 SDK 生成的 FaceProps.TIER_*（2.1 起已导出）。
+        private const val OUTPUT_TIER_APP =
+            atlas.face.sdk.FaceProps.TIER_CORE or
+                atlas.face.sdk.FaceProps.TIER_STANDARD or
+                atlas.face.sdk.FaceProps.TIER_DEBUG
 
         /** VIDEO 模式默认累计录制时长：3 分钟。 */
         const val DEFAULT_VIDEO_DUMP_DURATION_MS = 3 * 60 * 1000L
@@ -2055,18 +2121,22 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      *         头姿方向无效（`flags&HEADFRAME==0` 或 `headDirValid!=1`）时为 null。
      */
     private fun buildHeadDeviation(r: FaceResult): FloatArray? {
-        if ((r.flags and FaceFlag.HEADFRAME) == 0 || r.headDirValid < 1.0f) {
+        val dirValid = r.headDirValid()?.getOrNull(0) ?: 0
+        if (dirValid < 1) {
             // 诊断日志（节流）：头姿方向无效时罗盘不可用
             val nowMs = System.currentTimeMillis()
             if (nowMs - mDeviationLogMs > 5000L) {
                 mDeviationLogMs = nowMs
-                Log.w(TAG, "buildHeadDeviation: headDir invalid " +
-                    "(flags HEADFRAME=${(r.flags and FaceFlag.HEADFRAME) != 0}, headDirValid=${r.headDirValid}); 罗盘不可用")
+                Log.w(TAG, "buildHeadDeviation: headDir invalid (headDirValid=$dirValid); 罗盘不可用")
             }
             return null
         }
-        // Y/P 为 SDK 依据世界系单位向量算好的角度（正前方 (0,1,0) 对应 0/0）。
-        return floatArrayOf(r.headDirPitch, r.headDirYaw, 0f)
+        // Y/P 为 SDK 依据车辆系单位向量算好的角度（正前方 (0,1,0) 对应 0/0）。
+        return floatArrayOf(
+            r.headDirPitch()?.getOrNull(0) ?: 0f,
+            r.headDirYaw()?.getOrNull(0) ?: 0f,
+            0f
+        )
     }
 
     /** buildHeadDeviation 诊断日志节流时间戳。 */
@@ -2403,11 +2473,11 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         if (isDumpPropEnabled(value)) {
             val dumpDir = File(context?.filesDir, "debugDump").apply { mkdirs() }
             mDumpDir = dumpDir.absolutePath
-            FaceSDK.setDebugDumpPath(mDumpDir)
+            // SDK 2.x 移除了 setDebugDumpPath（debug 信息改由 output tier 输出），
+            // 这里只维护 App 侧 dump 目录。
             Log.i(TAG, "applyDumpState: enabled, dumpDir=$mDumpDir")
         } else {
             mDumpDir = null
-            FaceSDK.setDebugDumpPath("")
             Log.i(TAG, "applyDumpState: disabled")
         }
     }

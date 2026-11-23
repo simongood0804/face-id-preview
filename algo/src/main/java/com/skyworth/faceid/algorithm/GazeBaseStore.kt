@@ -7,121 +7,72 @@ package com.skyworth.faceid.algorithm
 import android.content.Context
 import android.util.Log
 import org.json.JSONObject
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
 
 /**
- * 视线基准（base）标定帧的本地持久化。
+ * 视线标定的本地持久化（SDK 2.1 设计）。
  *
- * SDK 的眼球转动中心标定只能由「一帧图像」现场计算，没有 setter / 导出接口，
- * 所以持久化的是**标定用的那一帧原始像素**（`base_frame.bin`，含二进制头），
- * 另外用 `base_meta.json` 存人类可读的标定信息（时间、尺寸、虹膜像素）供 UI 展示。
+ * SDK 自 2.1 起提供 `exportGazeCalibJson` / `importGazeCalibJson`，整套标定状态
+ * （相机→车辆外参基线、眼球转动中心、有效外眼角距尺度）都可由**一个 JSON 字符串**
+ * 完整导出与回灌，因此 App 不再需要保存基准帧原像素再回放重标。
  *
  * 目录：`filesDir/gaze_base/`
+ * - `gaze_calib.json`：SDK 导出的标定状态（启动时 import 回去）
+ * - `base_meta.json` ：App 侧元信息（标定时间、采集帧数、虹膜像素，供 UI 展示）
  *
- * 线程安全：读写在算法线程 / UI 线程均可能发生，方法内部无共享可变状态，
- * 文件写入先写临时文件再 `renameTo`，避免进程被杀时留下半个文件。
+ * 读写均先写临时文件再 `renameTo`，避免进程被杀时留下半个文件。
  */
 object GazeBaseStore {
 
     private const val TAG = "GazeBaseStore"
 
     private const val DIR_NAME = "gaze_base"
-    private const val FRAME_FILE = "base_frame.bin"
+    private const val CALIB_FILE = "gaze_calib.json"
     private const val META_FILE = "base_meta.json"
     private const val TEMP_SUFFIX = ".tmp"
 
-    /** 二进制头魔数 "GZBS"。 */
-    private const val MAGIC = 0x475A4253
-
-    /** 文件格式版本（头结构变化时递增）。 */
-    private const val VERSION = 1
-
-    /** 标定帧数据（原始像素 + 尺寸信息）。 */
-    class FrameData(
-        val data: ByteArray,
-        val width: Int,
-        val height: Int,
-        val stride: Int,
-        val format: Int
-    )
+    /** 旧版本（≤1.0.9）持久化的基准帧文件，SDK 2.1 起不再使用。 */
+    private const val LEGACY_FRAME_FILE = "base_frame.bin"
 
     private fun baseDir(context: Context): File =
         File(context.filesDir, DIR_NAME).apply { if (!exists()) mkdirs() }
 
     /**
-     * 保存标定帧原始像素（覆盖旧文件）。
+     * 保存 SDK 导出的标定 JSON（覆盖旧文件）。
      *
      * @return true 表示落盘成功
      */
-    fun saveFrame(
-        context: Context,
-        data: ByteArray,
-        width: Int,
-        height: Int,
-        stride: Int,
-        format: Int
-    ): Boolean {
+    fun saveCalibJson(context: Context, json: String): Boolean {
         return try {
-            val target = File(baseDir(context), FRAME_FILE)
-            val temp = File(target.parentFile, "$FRAME_FILE$TEMP_SUFFIX")
-            DataOutputStream(temp.outputStream().buffered()).use { out ->
-                out.writeInt(MAGIC)
-                out.writeInt(VERSION)
-                out.writeInt(width)
-                out.writeInt(height)
-                out.writeInt(stride)
-                out.writeInt(format)
-                out.writeInt(data.size)
-                out.write(data)
-                out.flush()
-            }
+            val target = File(baseDir(context), CALIB_FILE)
+            val temp = File(target.parentFile, "$CALIB_FILE$TEMP_SUFFIX")
+            temp.writeText(json)
             if (target.exists() && !target.delete()) {
-                Log.w(TAG, "saveFrame: failed to remove old frame")
+                Log.w(TAG, "saveCalibJson: failed to remove old file")
             }
             val ok = temp.renameTo(target)
-            Log.i(TAG, "saveFrame: ok=$ok size=${data.size} ${width}x$height stride=$stride fmt=$format")
+            Log.i(TAG, "saveCalibJson: ok=$ok bytes=${json.length}")
             ok
         } catch (e: Exception) {
-            Log.e(TAG, "saveFrame: failed", e)
+            Log.e(TAG, "saveCalibJson: failed", e)
             false
         }
     }
 
-    /** 读取标定帧；不存在或损坏时返回 null。 */
-    fun loadFrame(context: Context): FrameData? {
-        val file = File(baseDir(context), FRAME_FILE)
+    /** 读取标定 JSON；不存在或为空时返回 null。 */
+    fun loadCalibJson(context: Context): String? {
+        val file = File(baseDir(context), CALIB_FILE)
         if (!file.exists()) return null
         return try {
-            DataInputStream(file.inputStream().buffered()).use { input ->
-                val magic = input.readInt()
-                val version = input.readInt()
-                if (magic != MAGIC || version != VERSION) {
-                    Log.w(TAG, "loadFrame: bad header magic=0x${magic.toString(16)} ver=$version")
-                    return null
-                }
-                val width = input.readInt()
-                val height = input.readInt()
-                val stride = input.readInt()
-                val format = input.readInt()
-                val size = input.readInt()
-                if (width <= 0 || height <= 0 || size <= 0) {
-                    Log.w(TAG, "loadFrame: invalid size w=$width h=$height bytes=$size")
-                    return null
-                }
-                val data = ByteArray(size)
-                input.readFully(data)
-                Log.i(TAG, "loadFrame: ${width}x$height stride=$stride fmt=$format size=$size")
-                FrameData(data, width, height, stride, format)
-            }
+            val text = file.readText()
+            if (text.isBlank()) null else text
         } catch (e: Exception) {
-            Log.e(TAG, "loadFrame: failed", e)
+            Log.e(TAG, "loadCalibJson: failed", e)
             null
         }
     }
 
-    /** 保存标定元信息（供 UI 展示，缺失不影响重新标定）。 */
+    /** 保存标定元信息（供 UI 展示，缺失不影响标定恢复）。 */
     fun saveMeta(context: Context, calibration: GazeBaseCalibration): Boolean {
         return try {
             val json = JSONObject().apply {
@@ -168,14 +119,28 @@ object GazeBaseStore {
         }
     }
 
-    /** 是否已有可用的标定帧文件。 */
-    fun hasBase(context: Context): Boolean =
-        File(baseDir(context), FRAME_FILE).exists()
+    /** 是否已有可用的标定文件。 */
+    fun hasCalib(context: Context): Boolean =
+        File(baseDir(context), CALIB_FILE).exists()
 
-    /** 清除基准（标定帧 + 元信息）。 */
+    /** 清除标定（标定 JSON + 元信息）。 */
     fun clear(context: Context) {
-        File(baseDir(context), FRAME_FILE).delete()
+        File(baseDir(context), CALIB_FILE).delete()
         File(baseDir(context), META_FILE).delete()
-        Log.i(TAG, "clear: base removed")
+        Log.i(TAG, "clear: calibration removed")
+    }
+
+    /**
+     * 清理旧版本（≤1.0.9）遗留的基准帧文件。
+     *
+     * 老方案持久化 `base_frame.bin`（数 MB）并在启动时回放重标；SDK 2.1 起
+     * 标定状态由 JSON 导出/导入，该文件不再使用，启动时删掉以释放空间。
+     */
+    fun clearLegacyFrame(context: Context) {
+        val legacy = File(baseDir(context), LEGACY_FRAME_FILE)
+        if (!legacy.exists()) return
+        val size = legacy.length()
+        val removed = legacy.delete()
+        Log.i(TAG, "clearLegacyFrame: removed=$removed bytes=$size")
     }
 }

@@ -7,12 +7,13 @@ package com.skyworth.faceid.algorithm
 /**
  * 视线基准（base）标定结果快照。
  *
- * face-sdk 1.0.7 起，视线改为几何模型 `gaze = normalize(虹膜中心 - 眼球转动中心)`，
- * 转动中心由**一帧正视图**标定（`FaceSDK.calibrateGazeCenter`），SDK 侧不可序列化。
- * 因此本 App 的做法是：
- * 1. 采集阶段挑一帧质量最好的正视帧；
- * 2. 用该帧调 SDK 标定；
- * 3. 把**该帧原始像素**（连同宽高/stride/格式）落盘，下次初始化时原样回灌重新标定。
+ * 视线采用几何模型 `gaze = normalize(虹膜中心 − 眼球转动中心)`，转动中心由
+ * **一帧正视基准帧**标定（`FaceSDK.calibrateGazeCenter`）；相机外参基线由
+ * `FaceSDK.calibrateCameraPose` 同步标定（含有效外眼角距尺度）。
+ *
+ * SDK 2.1 起整套标定状态可由 `exportGazeCalibJson` / `importGazeCalibJson`
+ * 完整导出与回灌，因此 App 只持久化该 JSON（见 [GazeBaseStore]），
+ * **不再保存基准帧原像素**。
  *
  * 本类只描述「标定成功时的现场信息」，供 UI 展示与持久化元数据用。
  *
