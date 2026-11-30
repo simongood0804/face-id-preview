@@ -294,13 +294,18 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     // ============================================================
     // 视线基准（base）标定 —— 眼球转动中心几何视线（face-sdk 1.0.7）
     // ============================================================
-    // SDK 的转动中心只能由「一帧正视图像」现场标定，没有导出/回灌接口，
-    // 所以这里：挑一帧质量最好的正视帧 → calibrateGazeCenter → 把该帧原始
-    // 像素落盘（GazeBaseStore），下次初始化原样回灌重新标定。
+    // SDK 的转动中心只能由「一帧正视图像」现场标定，或由 zone-config 的
+    // gaze_rc 段（数值默认基准）提供，没有导出/回灌接口。所以这里：挑一帧
+    // 质量最好的正视帧 → calibrateGazeCenter → 把该帧原始像素落盘
+    // （GazeBaseStore），下次初始化原样回灌重新标定。
 
     /** 当前生效的基准；null = 未标定（此时 SDK 走标定前的眼/头加权视线）。 */
     @Volatile
     private var mGazeBase: GazeBaseCalibration? = null
+
+    /** 标定文件是否带 gaze_rc 段（SDK 已据此注入数值默认基准）。 */
+    @Volatile
+    private var mConfigHasGazeRc = false
 
     /** 基准变化回调（在算法线程触发，UI 层需自行切线程）。 */
     @Volatile
@@ -331,6 +336,20 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     private var mGazeBestWidth = 0
     private var mGazeBestHeight = 0
     private var mGazeBestIris = FloatArray(4)
+
+    /** 一帧待标定的正视帧。 */
+    private class GazeCalibFrame(
+        val score: Float,
+        val data: ByteArray,
+        val width: Int,
+        val height: Int
+    )
+
+    /**
+     * 质量最好的前 [GAZE_BASE_CALIB_FRAMES] 帧，供 SDK 多帧联合标定。
+     * SDK 的 rho/转动中心是跨帧平均量，多张正视帧比单帧重复推理更稳。
+     */
+    private val mGazeCalibFrames = ArrayList<GazeCalibFrame>()
 
     /** 相机内参缓存 `[fx, fy, cx, cy, width, height]`（标定文件加载后读取，供渲染层投影）。 */
     @Volatile
@@ -753,8 +772,13 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     // 已确认身份的相似度（与显示姓名同源；无确认身份时为 -1）
                     matchSimilarity = enrollMgr?.confirmedSimilarity() ?: -1f,
                     // eye.dlc 17 点眼部 + 转动中心几何视线（SDK 2.x 扁平数组）
+                    // 坐标同样是裁剪图坐标系，需要补回 ROI 偏移才能对齐预览画面
                     gazeFallback = (faceResult.gazeFallback()?.getOrNull(0) ?: 0) != 0,
-                    eyeLandmarks = toEyeLandmarkArray(faceResult.eyeLandmarks()),
+                    eyeLandmarks = faceResult.eyeLandmarks()?.also {
+                        if (mCropOffsetX != 0 || mCropOffsetY != 0) {
+                            applyCropOffset(it, mCropOffsetX, mCropOffsetY)
+                        }
+                    }.let { toEyeLandmarkArray(it) },
                     eyeLandmarksValid = faceResult.eyeLandmarksValid()?.getOrNull(0) ?: 0,
                     eyeIrisXY = toPointArray(faceResult.eyeIrisXY()),
                     eyeIrisValid = faceResult.eyeIrisValid()?.getOrNull(0) ?: 0,
@@ -1027,6 +1051,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         mGazeBestWidth = 0
         mGazeBestHeight = 0
         mGazeBestIris = FloatArray(4)
+        mGazeCalibFrames.clear()
         mGazeBaseCapturing = true
         Log.i(TAG, "beginGazeBaseCapture: delay=${GAZE_BASE_START_DELAY_MS}ms " +
             "window=${GAZE_BASE_WINDOW_MS}ms target=${GAZE_BASE_TARGET_FRAMES}")
@@ -1036,6 +1061,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         if (!mGazeBaseCapturing) return
         mGazeBaseCapturing = false
         mGazeBestFrame = null
+        mGazeCalibFrames.clear()
         mGazeBaseRejectReason = "已取消"
         Log.i(TAG, "cancelGazeBaseCapture: cancelled")
     }
@@ -1066,6 +1092,19 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 val headPitch = face.headPosePitch()?.getOrNull(0) ?: 0f
                 val posePenalty = Math.abs(headYaw) + Math.abs(headPitch)
                 val score = eyeMask * 1000f - posePenalty
+                // 维护质量最好的前 N 帧：SDK 标定结果（rho/转动中心）按帧
+                // 平均，多帧联合比单帧重复推理稳定。
+                val worst = mGazeCalibFrames.minByOrNull { it.score }?.score
+                if (mGazeCalibFrames.size < GAZE_BASE_CALIB_FRAMES ||
+                    score > (worst ?: Float.NEGATIVE_INFINITY)
+                ) {
+                    mGazeCalibFrames.add(
+                        GazeCalibFrame(score, frameData.copyOf(), width, height))
+                    mGazeCalibFrames.sortByDescending { it.score }
+                    while (mGazeCalibFrames.size > GAZE_BASE_CALIB_FRAMES) {
+                        mGazeCalibFrames.removeAt(mGazeCalibFrames.size - 1)
+                    }
+                }
                 if (score > mGazeBestScore) {
                     mGazeBestScore = score
                     mGazeBestFrame = frameData.copyOf()
@@ -1103,7 +1142,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         val width = mGazeBestWidth
         val height = mGazeBestHeight
         val usedFrames = mGazeBaseCandidateFrames
+        val calibFrames = ArrayList(mGazeCalibFrames)
         mGazeBestFrame = null
+        mGazeCalibFrames.clear()
 
         if (sdk == null || frameBytes == null || width <= 0 || height <= 0) {
             mGazeBaseRejectReason = "未采到两眼虹膜可信的正视帧"
@@ -1112,10 +1153,11 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         }
 
         val calibration = runGazeBaseCalibration(
-            frameBytes = frameBytes,
-            width = width,
-            height = height,
-            frames = usedFrames,
+            calibFrames = calibFrames,
+            bestFrameBytes = frameBytes,
+            bestWidth = width,
+            bestHeight = height,
+            capturedFrames = usedFrames,
             bestIris = mGazeBestIris
         )
         if (calibration == null) {
@@ -1156,14 +1198,16 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * @return 标定结果；SDK 标定失败时为 null
      */
     private fun runGazeBaseCalibration(
-        frameBytes: ByteArray,
-        width: Int,
-        height: Int,
-        frames: Int,
+        calibFrames: List<GazeCalibFrame>,
+        bestFrameBytes: ByteArray,
+        bestWidth: Int,
+        bestHeight: Int,
+        capturedFrames: Int,
         bestIris: FloatArray
     ): GazeBaseCalibration? {
         val sdk = mFaceSDK ?: return null
-        val image = FaceImage(frameBytes, width, height, 0, FaceImage.FACE_FMT_RGB)
+        val image = FaceImage(bestFrameBytes, bestWidth, bestHeight, 0,
+            FaceImage.FACE_FMT_RGB)
 
         // 1. 相机外参姿态基线 + 有效外眼角距（头正视假设，X=365mm 约束）
         val poseOk = try {
@@ -1177,14 +1221,23 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 "vehicle-frame angles keep old extrinsic")
         }
 
-        // 2. 眼球转动中心（几何视线模型）
+        // 2. 眼球转动中心（几何视线模型）：多张正视帧联合求解 rho/球心偏移
+        val calibImages = if (calibFrames.isEmpty()) {
+            arrayOf(image)
+        } else {
+            calibFrames.map {
+                FaceImage(it.data, it.width, it.height, 0, FaceImage.FACE_FMT_RGB)
+            }.toTypedArray()
+        }
         val calibrated = try {
-            sdk.calibrateGazeCenter(image, GAZE_BASE_CALIB_REPEAT)
+            sdk.calibrateGazeCenter(calibImages, GAZE_BASE_CALIB_REPEAT)
         } catch (e: Throwable) {
             Log.e(TAG, "runGazeBaseCalibration: calibrateGazeCenter threw", e)
             false
         }
         if (!calibrated) return null
+        Log.i(TAG, "runGazeBaseCalibration: gaze center from " +
+            "${calibImages.size} frame(s)")
 
         // 3. 导出标定状态（持久化由调用方完成）
         mLastGazeCalibJson = try {
@@ -1196,23 +1249,27 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
         return GazeBaseCalibration(
             capturedAtMs = System.currentTimeMillis(),
-            frameWidth = width,
-            frameHeight = height,
+            frameWidth = bestWidth,
+            frameHeight = bestHeight,
             frameStride = 0,
             frameFormat = FaceImage.FACE_FMT_RGB,
             leftIrisX = bestIris.getOrElse(0) { 0f },
             leftIrisY = bestIris.getOrElse(1) { 0f },
             rightIrisX = bestIris.getOrElse(2) { 0f },
             rightIrisY = bestIris.getOrElse(3) { 0f },
-            frames = frames
+            frames = capturedFrames
         )
     }
 
     /**
-     * 启动时恢复标定：`importGazeCalibJson` 回灌上次导出的标定 JSON。
+     * 启动时恢复视线基准：
+     * - 拍过本人基准（`filesDir/gaze_base/gaze_calib.json`）：`importGazeCalibJson`
+     *   回灌上次导出的标定 JSON，属性与外参一并恢复；
+     * - 从未拍过：若标定文件带 `gaze_rc` 段，SDK 已在 `loadZoneConfig` 时注入
+     *   数值默认基准，这里只标记 `isDefault` 供 UI 提示重拍；
+     * - 两者都没有：保持未标定状态（SDK 输出 -50° 哨兵视线），不影响其它功能。
      *
-     * 必须在 `loadZoneConfig` 之后调用（标定依赖内参/外参）；文件缺失或导入失败时
-     * 保持未标定状态（SDK 输出 -50° 哨兵视线），不影响其它功能。
+     * 必须在 `loadZoneConfig` 之后调用（标定依赖内参/外参）。
      */
     private fun restoreGazeBase(context: Context?) {
         val sdk = mFaceSDK
@@ -1223,9 +1280,55 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         // 迁移：删除旧方案（持久化基准帧回放重标）留下的数 MB 帧文件
         GazeBaseStore.clearLegacyFrame(context)
 
-        val calibJson = GazeBaseStore.loadCalibJson(context)
+        var calibJson = GazeBaseStore.loadCalibJson(context)
+        // 视线几何口径变更后旧标定不可用：
+        // - version < 5：眼角中点锚点前的旧格式；
+        // - v5 缺少 pupil_plane_ratio：没有 rho，瞳孔沿光轴位移无法反解；
+        // - v5 缺少 lid_open_ratio：没有开合基准，开合自适应不会生效。
+        // 命中任一条都直接清掉，避免 UI 显示「已标定」而视线实际降级。
+        if (!calibJson.isNullOrBlank()) {
+            var stale = false
+            var reason = ""
+            try {
+                val root = org.json.JSONObject(calibJson)
+                val version = root.optInt("version", 1)
+                val center = root.optJSONObject("rotation_center")
+                if (version in 0..4) {
+                    stale = true
+                    reason = "v$version needs v5"
+                } else if (center?.has("pupil_plane_ratio") != true) {
+                    stale = true
+                    reason = "missing pupil_plane_ratio"
+                } else if (center.has("lid_open_ratio") != true) {
+                    stale = true
+                    reason = "missing lid_open_ratio"
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "restoreGazeBase: malformed calib json", e)
+                stale = true
+                reason = "malformed"
+            }
+            if (stale) {
+                Log.w(TAG, "restoreGazeBase: saved calib $reason, cleared")
+                GazeBaseStore.clear(context)
+                calibJson = null
+            }
+        }
         if (calibJson.isNullOrBlank()) {
-            Log.i(TAG, "restoreGazeBase: no saved calibration json")
+            if (mConfigHasGazeRc) {
+                mGazeBase = GazeBaseCalibration(
+                    capturedAtMs = 0L,
+                    frameWidth = 0,
+                    frameHeight = 0,
+                    frameStride = 0,
+                    frameFormat = 0,
+                    frames = 0,
+                    isDefault = true
+                )
+                Log.i(TAG, "restoreGazeBase: using config gaze_rc default")
+            } else {
+                Log.i(TAG, "restoreGazeBase: no saved calibration json")
+            }
             return
         }
         val imported = try {
@@ -1235,7 +1338,20 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             false
         }
         if (!imported) {
-            Log.w(TAG, "restoreGazeBase: import failed, keep uncalibrated")
+            if (mConfigHasGazeRc) {
+                mGazeBase = GazeBaseCalibration(
+                    capturedAtMs = 0L,
+                    frameWidth = 0,
+                    frameHeight = 0,
+                    frameStride = 0,
+                    frameFormat = 0,
+                    frames = 0,
+                    isDefault = true
+                )
+                Log.w(TAG, "restoreGazeBase: import failed, fallback to config gaze_rc default")
+            } else {
+                Log.w(TAG, "restoreGazeBase: import failed, keep uncalibrated")
+            }
             return
         }
         mGazeBase = GazeBaseStore.loadMeta(context) ?: GazeBaseCalibration(
@@ -1430,7 +1546,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         /** 采满多少候选帧就提前结束采集。 */
         private const val GAZE_BASE_TARGET_FRAMES = 10
         /** 同一标定帧的重复推理次数（SDK 侧累加平均，抑制单帧检测噪声）。 */
-        private const val GAZE_BASE_CALIB_REPEAT = 3
+        private const val GAZE_BASE_CALIB_REPEAT = 1
+        /** 多帧联合标定使用的正视帧数（取质量最好的前 N 帧）。 */
+        private const val GAZE_BASE_CALIB_FRAMES = 3
         /** 标定时头中心的车辆系横坐标约束（mm，与分心点位 4/5 的 x=365 同源）。 */
         private const val GAZE_BASE_TARGET_X_MM = 365f
 
@@ -1811,8 +1929,15 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * 相机内参是启用 sphere gaze 的前提，必须设置否则视线数据不生效。
      */
     private fun applyCameraCalibration(sdk: FaceSDK, calibPath: String) {
+        mConfigHasGazeRc = false
         try {
             val json = org.json.JSONObject(File(calibPath).readText())
+
+            // 0. 是否带数值默认基准（SDK 在 loadZoneConfig 时已注入转动中心）
+            mConfigHasGazeRc = json.has("gaze_rc")
+            if (mConfigHasGazeRc) {
+                Log.i(TAG, "applyCameraCalibration: gaze_rc default baseline present")
+            }
 
             // 1. 相机内参（enable sphere gaze 的关键）
             val intrinsic = json.optJSONObject("camera_intrinsic")
@@ -1890,10 +2015,46 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     }
 
     /**
-     * 解析 dms_calibration.json 路径：优先模型目录（vendor/manifest 所在目录），
-     * 若不在模型目录则尝试从应用 assets/models 解压到 filesDir。
+     * 解析标定文件路径（vendor 优先，其次 assets 解压副本），
+     * 并把数值默认视线基准（`gaze_rc`）合入生效配置。
      */
     private fun resolveCalibrationPath(context: Context?): String? {
+        val base = resolveBaseCalibrationPath(context) ?: return null
+        return mergeGazeRcDefault(context, base) ?: base
+    }
+
+    /**
+     * 数值默认视线基准合入。
+     *
+     * App 不再在包里携带标定图片，默认基准只能来自配置文件的 `gaze_rc` 段；
+     * 但设备上 vendor 目录的 `dms_calibration.json` 优先级更高且通常没有该段。
+     * 这里把 assets 里的 `gaze_rc` 合并进一份副本再交给 SDK，不改动 vendor 原文件；
+     * 生效配置本来就带 `gaze_rc` 时直接返回 null（用原文件）。
+     */
+    private fun mergeGazeRcDefault(context: Context?, basePath: String): String? {
+        val ctx = context ?: return null
+        return try {
+            val base = org.json.JSONObject(File(basePath).readText())
+            if (base.has("gaze_rc")) return null
+            val asset = listOf(CALIBRATION_ASSET_NAME, "$MODEL_ASSET_PATH/$CALIBRATION_ASSET_NAME")
+                .firstOrNull { isAssetPresent(ctx, it) } ?: return null
+            val assetJson = ctx.assets.open(asset).use {
+                org.json.JSONObject(it.readBytes().toString(Charsets.UTF_8))
+            }
+            val defaultRc = assetJson.optJSONObject("gaze_rc") ?: return null
+            base.put("gaze_rc", defaultRc)
+            val dest = File(File(ctx.filesDir, "dms_calibration"), "dms_calibration.merged.json")
+            dest.parentFile?.mkdirs()
+            dest.writeText(base.toString(2))
+            Log.i(TAG, "mergeGazeRcDefault: $basePath + assets/$asset -> ${dest.absolutePath}")
+            dest.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "mergeGazeRcDefault: failed (${e.message}), use $basePath")
+            null
+        }
+    }
+
+    private fun resolveBaseCalibrationPath(context: Context?): String? {
         // 1. 模型目录（vendor 或 fallback 解压目录）
         val inModelDir = File(mModelDir, "dms_calibration.json")
         if (inModelDir.exists()) return inModelDir.absolutePath

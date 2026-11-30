@@ -22,6 +22,7 @@ import com.skyworth.faceid.bus.BusHub
 import com.skyworth.faceid.bus.BusPublisher
 import com.skyworth.faceid.signal.DistractionSourceStore
 import com.skyworth.faceid.signal.SignalDispatcher
+import com.skyworth.faceid.telemetry.LanTelemetryUi
 import com.skyworth.faceid.zone.HeadRayZoneDetector
 import com.skyworth.faceid.R
 
@@ -73,6 +74,9 @@ class FusionMonitorActivity : AppCompatActivity() {
      * 分心信号链路（与分心监测页一致）：头姿射线判定，非 SDK 的 `gazeDistracted`。
      */
     private var mDispatcher: SignalDispatcher? = null
+
+    /** 头姿/视线局域网传输（UDP → PC Rerun 虚拟座舱）。 */
+    private var mTelemetry: LanTelemetryUi? = null
 
     private var mAlgorithmEnabled = true
     private var mRendererSet = false
@@ -135,6 +139,14 @@ class FusionMonitorActivity : AppCompatActivity() {
         AlgoSession.get().fatigueRuleProvider = { rule }
         Log.i(TAG, "onCreate: fatigue rule provider set (levels=${rule.levels.size})")
 
+        // 局域网传输：开始/停止 + 目标地址（PC 上的 Rerun 虚拟座舱）
+        mTelemetry = LanTelemetryUi(
+            this,
+            findViewById(R.id.btn_lan_telemetry),
+            findViewById(R.id.btn_lan_target),
+            findViewById(R.id.tv_lan_status)
+        )
+
         Log.i(TAG, "onCreate: done")
     }
 
@@ -161,6 +173,8 @@ class FusionMonitorActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopPreview()
+        mTelemetry?.dispose()
+        mTelemetry = null
         super.onDestroy()
     }
 
@@ -207,6 +221,7 @@ class FusionMonitorActivity : AppCompatActivity() {
             // 5. 算法结果回调 → 聚合展示识别/疲劳/分心/行为
             algo.setResultCallback { result ->
                 mDispatcher?.processAlgorithmResult(result)
+                mTelemetry?.offer(result)
                 runOnUiThread { onAlgorithmResult(result) }
             }
 
@@ -314,10 +329,10 @@ class FusionMonitorActivity : AppCompatActivity() {
         } else {
             getString(R.string.fusion_eye_scope_dual)
         }
-        val baseText = if (base == null) {
-            getString(R.string.fusion_eye_base_none)
-        } else {
-            getString(R.string.fusion_eye_base_ready, scope, base.frames)
+        val baseText = when {
+            base == null -> getString(R.string.fusion_eye_base_none)
+            base.isDefault -> getString(R.string.fusion_eye_base_default)
+            else -> getString(R.string.fusion_eye_base_ready, scope, base.frames)
         }
         if (mEyeBaseStateText.text?.toString() != baseText) {
             mEyeBaseStateText.text = baseText
@@ -491,6 +506,7 @@ class FusionMonitorActivity : AppCompatActivity() {
             mBridge?.clearFaces()
             mBridge = null
             mDispatcher?.close()
+            mTelemetry?.stop()
             mFrameSession?.release()
             mAlgoSession?.setResultCallback(null)
             mAlgoSession?.release()

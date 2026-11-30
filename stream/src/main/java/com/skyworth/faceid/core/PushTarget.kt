@@ -30,6 +30,9 @@ object PushTarget {
     /** 摄像头切换中继端口（server.py 的 CSWITCH_PORT）。 */
     const val RELAY_PORT = 8081
 
+    /** 头姿/视线遥测 UDP 端口（PC 上 `faceid_cabin/cabin_scene.py` 监听此端口）。 */
+    const val TELEMETRY_PORT = 9100
+
     /** 流名（与 MediaMTX、中继的 CSWITCH_STREAM 一致）。 */
     const val STREAM = "test"
 

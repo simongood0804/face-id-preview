@@ -21,6 +21,7 @@ import com.skyworth.faceid.signal.DistractionSource
 import com.skyworth.faceid.signal.DistractionSourceStore
 import com.skyworth.faceid.signal.SignalDispatcher
 import com.skyworth.faceid.signal.VehicleSignalSource
+import com.skyworth.faceid.telemetry.LanTelemetryUi
 import com.skyworth.faceid.zone.HeadRayZoneDetector
 import com.skyworth.faceid.zone.RegionConfigLoader
 
@@ -66,6 +67,9 @@ class DistractionActivity : AppCompatActivity() {
     private var mDispatcher: SignalDispatcher? = null
     private var mVehicleSource: VehicleSignalSource? = null
 
+    /** 头姿/视线局域网传输（UDP → PC Rerun 虚拟座舱）。 */
+    private var mTelemetry: LanTelemetryUi? = null
+
     private var mAlgorithmEnabled = true
 
     /** 渲染器是否已设置（GLSurfaceView.setRenderer 仅能调用一次）。 */
@@ -91,6 +95,14 @@ class DistractionActivity : AppCompatActivity() {
         // face-sdk 1.0.7：拍摄基准——标定眼球转动中心（几何视线），
         // 结果进程内共享，融合监测页直接复用，无需重复标定
         mCaptureBaseButton.setOnClickListener { startGazeBaseCapture() }
+
+        // 局域网传输：开始/停止 + 目标地址（PC 上的 Rerun 虚拟座舱）
+        mTelemetry = LanTelemetryUi(
+            this,
+            findViewById(R.id.btn_lan_telemetry),
+            findViewById(R.id.btn_lan_target),
+            findViewById(R.id.tv_lan_status)
+        )
 
         Log.i(TAG, "onCreate: done")
     }
@@ -118,6 +130,8 @@ class DistractionActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopPreview()
+        mTelemetry?.dispose()
+        mTelemetry = null
         super.onDestroy()
     }
 
@@ -196,6 +210,7 @@ class DistractionActivity : AppCompatActivity() {
             algo.setResultCallback { result ->
                 mDispatcher?.processAlgorithmResult(result)
                 updateGazeBaseProgress(algo)
+                mTelemetry?.offer(result)
                 runOnUiThread { onAlgorithmResult(result) }
             }
 
@@ -260,7 +275,11 @@ class DistractionActivity : AppCompatActivity() {
         val algorithm = session?.algorithm() ?: return
         val base = algorithm.currentGazeBase()
         mGazeBaseText.text = if (base != null) {
-            getString(R.string.gaze_base_saved, base.eyeScope, base.frames)
+            if (base.isDefault) {
+                getString(R.string.gaze_base_default)
+            } else {
+                getString(R.string.gaze_base_saved, base.eyeScope, base.frames)
+            }
         } else {
             val reason = algorithm.gazeBaseRejectReason()
             if (reason != null) {
@@ -282,6 +301,7 @@ class DistractionActivity : AppCompatActivity() {
             mBridge?.clearFaces()
             mVehicleSource?.disconnect()
             mDispatcher?.close()
+            mTelemetry?.stop()
             mFrameSession?.release()
             mAlgoSession?.setResultCallback(null)
             mAlgoSession?.release()

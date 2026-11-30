@@ -11,6 +11,11 @@
   "forward_reference": {
     "sphere_yaw": -10.34, "sphere_pitch": -35.91
   },
+  "gaze_rc": {
+    "zref_mm": 924.3,
+    "radius_mm": 11.1,
+    "off_mm": [-1.841, -3.525, -9.451, -0.711, -3.907, -9.451]
+  },
   "gaze_fusion": {
     "headpose_yaw_weight": 0.8,
     "gaze_yaw_weight": 1.4,

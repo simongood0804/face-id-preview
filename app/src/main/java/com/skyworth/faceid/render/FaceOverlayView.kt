@@ -441,9 +441,17 @@ class FaceOverlayView @JvmOverloads constructor(
                     canvas.drawRect(left, top - poseHeight - 6, left + poseWidth + 8, top, mBgPaint)
                     canvas.drawText(poseText, left + 4, top - 6, mPosePaint)
 
-                    // 绘制 5 关键点（紫色，瞳孔/鼻尖/嘴角）
-                    face.keypoints?.forEach { pt ->
-                        canvas.drawCircle(pt.x * scaleX, pt.y * scaleY, 4f, mKeypointPaint)
+                    // 绘制 eye.dlc 17 点眼部区域关键点（浅绿，每眼 17 点）
+                    face.eyeLandmarks?.let { landmarks ->
+                        for (eye in 0 until 2) {
+                            if ((face.eyeLandmarksValid and (1 shl eye)) == 0) continue
+                            val points = landmarks.getOrNull(eye) ?: continue
+                            for (point in points) {
+                                if (point.size < 2 || point[0] <= 0f) continue
+                                canvas.drawCircle(point[0] * scaleX, point[1] * scaleY,
+                                    3f, mEyePointPaint)
+                            }
+                        }
                     }
 
                     // 头姿坐标轴已按需求移除；头朝向以左下角俯视罗盘示意
