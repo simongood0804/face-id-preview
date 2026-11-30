@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.skyworth.faceid.algorithm.FaceEnrollmentManager
 import com.skyworth.faceid.algorithm.FaceIDAlgorithmImpl
+import com.skyworth.faceid.algorithm.FrameLog
 import com.skyworth.faceid.algorithm.FrameProcessor
 import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
 import com.skyworth.faceid.behavior.BehaviorStateMachine
@@ -244,7 +245,7 @@ class AlgoSession private constructor() {
         //   无法区分是"算法 raw 在抖"还是"状态机自己振荡"。
         //   判读：raw 恒定而 confirmed 翻转 → 状态机问题；
         //         raw 在 0/1 间交替 → 算法返回值抖动，需算法侧解决。
-        if (mBehaviorProbeCount++ % BEHAVIOR_PROBE_INTERVAL == 0L) {
+        if (FrameLog.VERBOSE && mBehaviorProbeCount++ % BEHAVIOR_PROBE_INTERVAL == 0L) {
             val probs = result.behaviorProbs
             // 1.0.6 起行为结果主要来自 behaviorDetClasses，探针同时打印检测明细，
             // 便于区分"算法没检出"与"状态机未确认"。

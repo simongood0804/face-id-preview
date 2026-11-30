@@ -679,7 +679,7 @@ class RecognitionActivity : AppCompatActivity() {
 
     /** JNI 帧读取（复用 NativeFrameReader 公共能力）。 */
     private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height)
     }
 
     companion object {

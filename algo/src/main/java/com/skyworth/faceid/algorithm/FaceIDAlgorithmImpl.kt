@@ -56,6 +56,11 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** AAR FaceSDK 实例，替代旧 mNativeHandle。 */
     private var mFaceSDK: FaceSDK? = null
 
+    // ---- [APP-PERF] FaceSDK 调用耗时统计（算法线程串行访问）----
+    private var mPerfSdkFrames = 0
+    private var mPerfSdkSumMs = 0L
+    private var mPerfSdkMaxMs = 0L
+
     /** 裁剪偏移（FrameProcessor 在 processFrame 前通过 [setCropOffset] 设置）。 */
     @Volatile var mCropOffsetX: Int = 0
     @Volatile var mCropOffsetY: Int = 0
@@ -200,7 +205,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** 连续 dump 保存子目录（采集线程写）。 */
     private var mContinuousSaveDir: File? = null
 
-    /** 最近一帧原始 UYVY 数据缓存（手动触发时保存此帧）。 */
+    /** 最近一帧原始 RGB888 数据缓存（手动触发时保存此帧）。 */
     private var mLatestFrame: ByteArray? = null
     private var mLatestW = 0
     private var mLatestH = 0
@@ -519,6 +524,20 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         }
     }
 
+    /** [APP-PERF] 汇总 FaceSDK 调用耗时（每 30 帧一条；与 [PERF] 的"推理"差值 = 本地后处理）。 */
+    private fun collectSdkPerf(ms: Long) {
+        mPerfSdkFrames++
+        mPerfSdkSumMs += ms
+        if (ms > mPerfSdkMaxMs) mPerfSdkMaxMs = ms
+        if (mPerfSdkFrames >= 30) {
+            Log.i(TAG, "[APP-PERF] 30帧: sdk.infer avg=%.1fms max=%dms".format(
+                mPerfSdkSumMs.toFloat() / mPerfSdkFrames, mPerfSdkMaxMs))
+            mPerfSdkFrames = 0
+            mPerfSdkSumMs = 0
+            mPerfSdkMaxMs = 0
+        }
+    }
+
     override fun processFrame(
         frameData: ByteArray?,
         width: Int,
@@ -541,7 +560,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             val image = FaceImage(frameData, width, height, 0, FaceImage.FACE_FMT_RGB)
 
             // SDK 2.x：整帧一次返回字段流结果（FaceResult），按 faceIndex 取每张脸
+            val tSdk0 = System.currentTimeMillis()
             val faceResult = sdk.infer(image)
+            collectSdkPerf(System.currentTimeMillis() - tSdk0)
             val n = faceResult.faceCount
 
             // 第 0 张脸的检测框（SDK 返回拷贝，裁剪偏移直接在这里折算）
@@ -617,8 +638,8 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 // 68 点扁平数组（136 = 68×2）直接供 Estimator 使用。
                 val flatLandmarks: FloatArray? = lmFlat?.takeIf { it.size >= 136 }
                 val eyeEst = flatLandmarks?.let { mEyeMouthEstimator.estimate(it) }
-                // [EYE-CAL] 临时调试：输出每帧 aperture（睑距/脸宽）、EAR 与归一化开合度，用于重新标定阈值（采集后移除）
-                if (eyeEst != null) {
+                // [EYE-CAL] 逐帧调试日志（默认关闭，见 FrameLog）
+                if (FrameLog.VERBOSE && eyeEst != null) {
                     Log.d(TAG, "[EYE-CAL] aperture=%.4f ear=%.4f faceW=%.1f ratio=%.2f mar=%.4f mouthRatio=%.2f"
                         .format(eyeEst.aperture, eyeEst.ear, eyeEst.faceWidth, eyeEst.eyeOpenRatio, eyeEst.mar, eyeEst.mouthOpenRatio))
                 }
@@ -662,9 +683,8 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                 val eyeOpen = if (useLocal) eyeOpenLocal else eyeOpenSdk
                 val mouthOpen = if (useLocal) mouthOpenLocal else mouthOpenSdk
 
-                // [EYE-CMP] 双方案对比日志：同时打印两套判定与各自依据，用于实测比较准确率。
-                // 采集完成后可移除（连同 eyeOpenLocal / mouthOpenLocal / eyeMouthLocalValid 字段）。
-                Log.d(TAG, "[EYE-CMP] used=%s | A(local): eye=%s mouth=%s | B(sdk): eye=%s mouth=%s | ".format(
+                // [EYE-CMP] 双方案对比日志（默认关闭，见 FrameLog）
+                if (FrameLog.VERBOSE) Log.d(TAG, "[EYE-CMP] used=%s | A(local): eye=%s mouth=%s | B(sdk): eye=%s mouth=%s | ".format(
                     if (useLocal) "local" else "sdk",
                     if (eyeOpenLocal) "OPEN" else "CLOSED",
                     if (mouthOpenLocal) "OPEN" else "CLOSED",
@@ -1573,14 +1593,14 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     }
 
     /**
-     * 缓存最近一帧原始 UYVY 数据，并以帧驱动方式检测系统属性变化。
+     * 缓存最近一帧原始 RGB888 数据，并以帧驱动方式检测系统属性变化。
      * 由 FrameProcessor 在收到原始帧时调用：
      * - 每次缓存当前帧（手动触发 [triggerManualDump] 时保存此帧）
      * - 顺带检查 algorithm_face_dump_enable 是否变化，变化则重新应用 dump 状态
      */
-    override fun dumpOriginalFrame(uyvyData: ByteArray, width: Int, height: Int) {
+    override fun dumpOriginalFrame(rgbData: ByteArray, width: Int, height: Int) {
         synchronized(this) {
-            mLatestFrame = uyvyData
+            mLatestFrame = rgbData
             mLatestW = width
             mLatestH = height
         }
@@ -1619,8 +1639,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         mDumpExecutor.execute {
             val ok = try {
                 val index = mDumpFrameCount++
-                val rgb = uyvyToRgb(frame, w, h)
-                savePng(File(dir, "dumpOrigin$index.png"), rgb, w, h)
+                savePng(File(dir, "dumpOrigin$index.png"), frame, w, h)
                 Log.i(TAG, "triggerManualDump: saved dumpOrigin$index.png (${w}x${h})")
                 true
             } catch (e: Exception) {
@@ -1645,7 +1664,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /**
      * 启动连续 dump。
      *
-     * **PNG / JPEG 模式**：定时（[intervalMs] 间隔）从最近一帧原始 UYVY 采样保存，
+     * **PNG / JPEG 模式**：定时（[intervalMs] 间隔）从最近一帧原始 RGB888 采样保存，
      * 共 [totalFrames] 帧（保存驱动采样，采满即结束）。目录 `debugDump/continuous/dumpOrigin{idx}.{png,jpg}`。
      *
      * **VIDEO 模式**（2026-09 调整）：不再以帧数为准，改为**累计录制时长** [videoDurationMs]（默认 3 分钟），
@@ -1743,7 +1762,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     return
                 }
             }
-            // 采样最近一帧（UYVY 拷贝，避免被主线程后续覆盖）
+            // 采样最近一帧（RGB888 拷贝，避免被主线程后续覆盖）
             val frame: ByteArray?; val w: Int; val h: Int
             synchronized(this@FaceIDAlgorithmImpl) {
                 frame = mLatestFrame
@@ -1878,9 +1897,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     /** VIDEO 模式累计录制时长上限（ms）；非视频模式为 0。 */
     private var mVideoDurationLimitMs = 0L
     private var mVideoPtsUs = 0L
-    /** 视频帧转换复用缓冲（仅尺寸变化时分配，避免每帧 5.4MB 数组引发 GC）。 */
-    private var mVideoRgbBuf: ByteArray? = null
-    private var mVideoRgbSize = 0
+    /** 视频帧 NV12 复用缓冲（仅尺寸变化时分配）。 */
     private var mVideoNv12Buf: ByteArray? = null
     private var mVideoNv12Size = 0
     /** 视频输出 MP4 文件。 */
@@ -2198,38 +2215,6 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     }
 
     /**
-     * UYVY 帧数据 → RGB888（参照 FrameProcessor.cropFrame 的转换公式）。
-     * 可传入 [dst] 复用缓冲（大小须 ≥ width*height*3），避免高频路径每帧分配大数组。
-     */
-    private fun uyvyToRgb(data: ByteArray, width: Int, height: Int, dst: ByteArray? = null): ByteArray {
-        val rgb = dst ?: ByteArray(width * height * 3)
-        var dstIdx = 0
-        for (row in 0 until height) {
-            var srcCol = 0
-            for (col in 0 until width step 2) {
-                val srcPos = row * width * 2 + srcCol * 2
-                val u = data[srcPos].toInt() and 0xFF
-                val y0 = data[srcPos + 1].toInt() and 0xFF
-                val v = data[srcPos + 2].toInt() and 0xFF
-                val y1 = data[srcPos + 3].toInt() and 0xFF
-                srcCol += 2
-
-                fun clamp(v: Int): Byte = when { v < 0 -> 0; v > 255 -> 255; else -> v }.toByte()
-                val c0 = y0 - 16; val d = u - 128; val e = v - 128
-                rgb[dstIdx++] = clamp((298 * c0 + 409 * e + 128) shr 8)
-                rgb[dstIdx++] = clamp((298 * c0 - 100 * d - 208 * e + 128) shr 8)
-                rgb[dstIdx++] = clamp((298 * c0 + 516 * d + 128) shr 8)
-
-                val c1 = y1 - 16
-                rgb[dstIdx++] = clamp((298 * c1 + 409 * e + 128) shr 8)
-                rgb[dstIdx++] = clamp((298 * c1 - 100 * d - 208 * e + 128) shr 8)
-                rgb[dstIdx++] = clamp((298 * c1 + 516 * d + 128) shr 8)
-            }
-        }
-        return rgb
-    }
-
-    /**
      * 将 RGB888 帧数据保存为 PNG。
      */
     private fun savePng(file: File, data: ByteArray, width: Int, height: Int) {
@@ -2304,29 +2289,27 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     private var mDeviationLogMs = 0L
 
     /**
-     * 连续 dump 保存：UYVY → RGB → PNG，**原尺寸**（1600×1300 等，不缩图）。
+     * 连续 dump 保存 PNG，**原尺寸**（1600×1300 等，不缩图）。
      *
      * 由保存驱动采样调用（采一帧存一帧），保存多快采多快，不丢帧，最终存满 totalFrames。
      */
     private fun savePngScaled(file: File, data: ByteArray, w: Int, h: Int) {
         try {
             if (w <= 0 || h <= 0) return
-            // 原尺寸：UYVY → RGB888 → savePng（全分辨率）
-            val rgb = uyvyToRgb(data, w, h)
-            savePng(file, rgb, w, h)
+            savePng(file, data, w, h)
         } catch (e: Exception) {
             Log.e(TAG, "savePngScaled: failed", e)
         }
     }
 
     /**
-     * 连续 dump JPEG 模式：UYVY → RGB → JPEG（原尺寸）。
+     * 连续 dump JPEG 模式：RGB888 → JPEG（原尺寸）。
      * 用 Bitmap.compress(JPEG, 90) 压缩，文件比 PNG 小、编码更快。
      */
     private fun saveJpegScaled(file: File, data: ByteArray, w: Int, h: Int) {
         try {
             if (w <= 0 || h <= 0) return
-            val rgb = uyvyToRgb(data, w, h)
+            val rgb = data
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val pixels = IntArray(w * h)
             var i = 0
@@ -2402,11 +2385,11 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     }
 
     /**
-     * 视频模式：把一帧 UYVY 编码进 MP4。
-     * 流程：UYVY→RGB→NV12 → encoder 输入 → 编码 → muxer 写采样。
+     * 视频模式：把一帧 RGB888 编码进 MP4。
+     * 流程：RGB→NV12 → encoder 输入 → 编码 → muxer 写采样。
      * 编码器在**首帧**用实际帧尺寸初始化（不同摄像头分辨率不同）。
      */
-    private fun encodeVideoFrame(uyvy: ByteArray, w: Int, h: Int) {
+    private fun encodeVideoFrame(rgb888: ByteArray, w: Int, h: Int) {
         // 首帧延迟初始化编码器：用实际帧尺寸，避免尺寸不匹配导致全绿
         if (mVideoEncoder == null) {
             val dir = mContinuousSaveDir
@@ -2418,10 +2401,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         val encoder = mVideoEncoder ?: return
         val muxer = mVideoMuxer ?: return
         try {
-            // 复用转换缓冲（仅尺寸变化时分配），避免每帧 5.4MB 数组引发 GC 卡顿
-            val rgb = obtainVideoRgb(w, h)
-            uyvyToRgb(uyvy, w, h, rgb)
-            val nv12 = rgbToNv12(rgb, w, h, obtainVideoNv12(w, h))
+            val nv12 = rgbToNv12(rgb888, w, h, obtainVideoNv12(w, h))
             // PTS 用真实经过时间（单调时钟），播放时长与实际采集一致，避免快进
             val pts = ((SystemClock.elapsedRealtimeNanos() - mVideoStartNanos) / 1_000).coerceAtLeast(mVideoPtsUs)
             mVideoPtsUs = pts
@@ -2437,14 +2417,6 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         } catch (e: Exception) {
             Log.e(TAG, "encodeVideoFrame: failed", e)
         }
-    }
-
-    /** 获取复用的 RGB 缓冲（写入并返回；仅尺寸变化时重新分配）。 */
-    private fun obtainVideoRgb(w: Int, h: Int): ByteArray {
-        val need = w * h * 3
-        return if (mVideoRgbBuf == null || mVideoRgbSize != need) {
-            ByteArray(need).also { mVideoRgbBuf = it; mVideoRgbSize = need }
-        } else mVideoRgbBuf!!
     }
 
     /** 获取复用的 NV12 缓冲（仅尺寸变化时重新分配）。 */

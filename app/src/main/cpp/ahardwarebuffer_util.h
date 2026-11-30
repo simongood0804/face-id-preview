@@ -7,8 +7,7 @@
 // 像素字节序（**最易错的地方，务必按此读**）：
 //   相机帧为 UYVY，每 4 字节两个像素，顺序是 `[U][Y0][V][Y1]`（**U 在第 0 字节**）。
 //   依据：docs/FaceID_SO对接说明.md（`[U0 Y0 V0 Y1] [U2 Y2 V2 Y3] ...`）以及算法路径
-//   algo/src/main/java/com/skyworth/faceid/algorithm/FrameProcessor.kt 的
-//   convertUyvyToRgb888()（实际在跑且人脸识别正确的那份实现）。
+//   app/src/main/cpp/hardware_buffer_reader.cpp 的 uyvyToRgb888()（native，实际在跑的转换）。
 //   注意 FrameProcessor.kt 的 KDoc 把顺序写成 `Y0 U Y1 V`，是注释笔误，以实现为准。
 //   按 `[Y0][U][Y1][V]` 去读会「亮度/色度错位」：IR 画面（U/V≈128）表现为
 //   **整幅纯绿但人物轮廓清晰**。
