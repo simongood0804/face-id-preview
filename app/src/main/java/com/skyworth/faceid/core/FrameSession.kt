@@ -32,8 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * 线程安全：acquire/release 加锁，引用计数原子。
  */
 class FrameSession private constructor(
-    /** 读取 HardwareBuffer 为 ByteArray（调用方 JNI 提供，须在帧有效期内调用）。 */
-    private val readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int) -> ByteArray?
+    /** 读取 HardwareBuffer 为 RGB888 并写入复用缓冲（调用方 JNI 提供，须在帧有效期内调用）。 */
+    private val readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray) -> Boolean
 ) {
 
     private val TAG = "FrameSession"
@@ -228,11 +228,11 @@ class FrameSession private constructor(
         /**
          * 获取相机帧会话（进程级单例，首次创建时注入 readFrame）。
          *
-         * @param readFrame 读取 HardwareBuffer 为 ByteArray 的回调（调用方 JNI 提供）。
+         * @param readFrame 读取 HardwareBuffer 到复用缓冲的回调（调用方 JNI 提供）。
          * @return 单例实例（首次创建后复用，readFrame 仅首次生效）。
          */
         @JvmStatic
-        fun get(readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int) -> ByteArray?): FrameSession {
+        fun get(readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray) -> Boolean): FrameSession {
             return sInstance ?: synchronized(this) {
                 sInstance ?: FrameSession(readFrame).also { sInstance = it }
             }

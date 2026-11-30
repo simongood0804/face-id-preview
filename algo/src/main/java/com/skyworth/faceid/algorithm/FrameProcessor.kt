@@ -47,7 +47,9 @@ class FrameProcessor(
         /** 帧线程读取 + native UYVY→RGB 的耗时（用于 [PERF] 统计）。 */
         val prepMs: Long,
         /** EVS 回调收到该帧的时刻（elapsedRealtime，用于端到端链路耗时）。 */
-        val recvMs: Long
+        val recvMs: Long,
+        /** 处理完（或被单槽替换丢弃）后归还缓冲；null = 调用方自行管理。 */
+        val onRelease: ((ByteArray) -> Unit)? = null
     )
 
     @Volatile private var mPending: PendingFrame? = null
@@ -77,15 +79,21 @@ class FrameProcessor(
      * @param data   RGB888（width*height*3），由 [FrameDistributor] 在帧线程用 native 转换得到
      * @param prepMs 该帧读取 + 转换耗时（帧线程测得），仅用于 [PERF] 统计
      * @param recvMs EVS 回调收到该帧的时刻（elapsedRealtime），用于端到端链路耗时
+     * @param onRelease 处理完/被丢弃后归还缓冲（配合 RgbFramePool 复用）
      */
-    fun submitFrame(data: ByteArray, w: Int, h: Int, prepMs: Long = 0, recvMs: Long = 0) {
+    fun submitFrame(data: ByteArray, w: Int, h: Int, prepMs: Long = 0, recvMs: Long = 0,
+                    onRelease: ((ByteArray) -> Unit)? = null) {
         // 原图 dump：收到完整 RGB 帧时，dump 未裁剪的原始画面
         mAlgorithm.dumpOriginalFrame(data, w, h)
 
         synchronized(this) {
-            // 上一帧尚未取走、新帧又到 → 旧帧被单槽覆盖，记一次丢帧
-            if (mProcessing && mPending != null) mPerfDropped++
-            mPending = PendingFrame(data, w, h, prepMs, recvMs)
+            // 上一帧尚未取走、新帧又到 → 旧帧被单槽覆盖，记一次丢帧并归还其缓冲
+            val old = mPending
+            if (mProcessing && old != null) {
+                mPerfDropped++
+                old.onRelease?.invoke(old.data)
+            }
+            mPending = PendingFrame(data, w, h, prepMs, recvMs, onRelease)
             if (!mProcessing) {
                 mProcessing = true
                 mExecutor.submit { processLoop() }
@@ -102,33 +110,45 @@ class FrameProcessor(
                     mPending = null
                 }
 
-                // 帧线程已在 native 侧转好 RGB888，这里直接原图推理。
-                // 坐标天然为原图空间，无需裁剪偏移修正（offset 置 0）。
-                val rgb = p.data
-                val tInfer0 = System.currentTimeMillis()
+                try {
+                    // 帧线程已在 native 侧转好 RGB888，这里直接原图推理。
+                    // 坐标天然为原图空间，无需裁剪偏移修正（offset 置 0）。
+                    val rgb = p.data
+                    val tInfer0 = System.currentTimeMillis()
 
-                mAlgorithm.setCropOffset(0, 0)
-                val result = mAlgorithm.processFrame(rgb, p.w, p.h, 0)
-                val tDone = System.currentTimeMillis()
+                    mAlgorithm.setCropOffset(0, 0)
+                    val result = mAlgorithm.processFrame(rgb, p.w, p.h, 0)
+                    val tDone = System.currentTimeMillis()
 
-                val convertMs = p.prepMs
-                val inferMs = tDone - tInfer0
-                collectPerfStats(convertMs, inferMs, tDone)
+                    val convertMs = p.prepMs
+                    val inferMs = tDone - tInfer0
+                    collectPerfStats(convertMs, inferMs, tDone)
 
-                logger.fine("full ${p.w}x${p.h} prep=${convertMs}ms infer=${inferMs}ms face=${result.faceId}")
+                    logger.fine("full ${p.w}x${p.h} prep=${convertMs}ms infer=${inferMs}ms face=${result.faceId}")
 
-                try { mCallback(result) } catch (e: Exception) { logger.log(Level.SEVERE, "cb error", e) }
+                    try { mCallback(result) } catch (e: Exception) { logger.log(Level.SEVERE, "cb error", e) }
 
-                // 端到端链路：EVS 回调收到帧 → 算法结果回调返回（不含 UI 线程派发）
-                if (p.recvMs > 0) {
-                    val latencyMs = android.os.SystemClock.elapsedRealtime() - p.recvMs
-                    mPerfLatencySumMs += latencyMs
-                    if (latencyMs > mPerfMaxLatencyMs) mPerfMaxLatencyMs = latencyMs
-                    mPerfLatencyCount++
+                    // 端到端链路：EVS 回调收到帧 → 算法结果回调返回（不含 UI 线程派发）
+                    if (p.recvMs > 0) {
+                        val latencyMs = android.os.SystemClock.elapsedRealtime() - p.recvMs
+                        mPerfLatencySumMs += latencyMs
+                        if (latencyMs > mPerfMaxLatencyMs) mPerfMaxLatencyMs = latencyMs
+                        mPerfLatencyCount++
+                    }
+                } finally {
+                    // 推理/回调结束，归还复用缓冲（异常路径也归还）
+                    p.onRelease?.invoke(p.data)
                 }
             } catch (e: Exception) {
                 logger.log(Level.SEVERE, "loop error", e)
-                synchronized(this) { mProcessing = false }; return
+                val leftover = synchronized(this) {
+                    val x = mPending
+                    mPending = null
+                    mProcessing = false
+                    x
+                }
+                leftover?.onRelease?.invoke(leftover.data)
+                return
             }
         }
     }

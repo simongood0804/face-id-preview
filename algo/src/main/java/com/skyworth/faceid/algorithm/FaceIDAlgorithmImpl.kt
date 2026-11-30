@@ -218,6 +218,8 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     private val mMainHandler = Handler(Looper.getMainLooper())
     /** 上一次读取到的属性值，用于检测变化。 */
     @Volatile private var mLastDumpPropValue: String? = null
+    /** 上一次检查 dump 属性的时刻（elapsedRealtime，用于节流）。 */
+    private var mLastDumpPropCheckMs = 0L
     /** 属性名。 */
     private val PROP_DUMP_ENABLE = "algorithm_face_dump_enable"
 
@@ -1538,6 +1540,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         /** VIDEO 模式默认累计录制时长：3 分钟。 */
         const val DEFAULT_VIDEO_DUMP_DURATION_MS = 3 * 60 * 1000L
 
+        /** dump 系统属性检查间隔（帧驱动，节流到 1s）。 */
+        private const val DUMP_PROP_CHECK_INTERVAL_MS = 1000L
+
         /** 标定文件名（2026-10-09 起位于 assets 根目录）。 */
         private const val CALIBRATION_ASSET_NAME = "dms_calibration.json"
 
@@ -1599,10 +1604,13 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * - 顺带检查 algorithm_face_dump_enable 是否变化，变化则重新应用 dump 状态
      */
     override fun dumpOriginalFrame(rgbData: ByteArray, width: Int, height: Int) {
+        // rgbData 由帧池复用，下一帧会被覆盖：只有 dump 开启时才复制一份由本类独占，
+        // 关闭时不持有引用，避免常驻 6MB 与误用已被覆盖的数据。
+        val dumpOn = mDumpDir != null
         synchronized(this) {
-            mLatestFrame = rgbData
-            mLatestW = width
-            mLatestH = height
+            mLatestFrame = if (dumpOn) rgbData.copyOf() else null
+            mLatestW = if (dumpOn) width else 0
+            mLatestH = if (dumpOn) height else 0
         }
         checkDumpPropChange()
     }
@@ -1762,14 +1770,14 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     return
                 }
             }
-            // 采样最近一帧（RGB888 拷贝，避免被主线程后续覆盖）
+            // 采样最近一帧（mLatestFrame 已由 dumpOriginalFrame 复制为独占数组，无需再拷贝）
             val frame: ByteArray?; val w: Int; val h: Int
             synchronized(this@FaceIDAlgorithmImpl) {
                 frame = mLatestFrame
                 w = mLatestW; h = mLatestH
             }
             if (frame != null && w > 0 && h > 0) {
-                val copy = frame.copyOf()
+                val copy = frame
                 val dir = mContinuousSaveDir
                 if (dir != null) {
                     // 同步保存本帧（保存多快就多快，不丢帧），成功后才 +index 并调度下一帧
@@ -2527,12 +2535,16 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      */
     private fun readDumpProp(): String? {
         return try {
-            val clazz = Class.forName("android.os.SystemProperties")
-            val method = clazz.getMethod("get", String::class.java, String::class.java)
-            method.invoke(null, PROP_DUMP_ENABLE, "disable") as String
+            mDumpPropGetter.invoke(null, PROP_DUMP_ENABLE, "disable") as String
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** SystemProperties.get(String, String) 的反射句柄（只解析一次，避免每帧 Class.forName + getMethod）。 */
+    private val mDumpPropGetter: java.lang.reflect.Method by lazy {
+        Class.forName("android.os.SystemProperties")
+            .getMethod("get", String::class.java, String::class.java)
     }
 
     /**
@@ -2611,6 +2623,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             Log.i(TAG, "applyDumpState: enabled, dumpDir=$mDumpDir")
         } else {
             mDumpDir = null
+            // 关闭 dump 后不再需要缓存帧（缓冲由帧池复用，避免残留 6MB）
+            synchronized(this) {
+                mLatestFrame = null
+                mLatestW = 0
+                mLatestH = 0
+            }
             Log.i(TAG, "applyDumpState: disabled")
         }
     }
@@ -2621,6 +2639,10 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
      * （在 GL/帧线程执行，属性读取开销极小，可忽略）。
      */
     private fun checkDumpPropChange() {
+        // 每帧读取 system property 会带来反射 + getenv 开销，这里按 1s 节流即可
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - mLastDumpPropCheckMs < DUMP_PROP_CHECK_INTERVAL_MS) return
+        mLastDumpPropCheckMs = now
         val current = readDumpProp()
         val last = mLastDumpPropValue
         if (current != last) {

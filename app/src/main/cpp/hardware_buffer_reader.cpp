@@ -271,4 +271,121 @@ Java_com_skyworth_faceid_core_NativeFrameReader_nativeReadHardwareBufferRgb(
     return result;
 }
 
+/**
+ * 读取相机 HardwareBuffer 并转换为 RGB888，**写入调用方提供的数组**（RgbFramePool 复用）。
+ *
+ * 与 [nativeReadHardwareBufferRgb] 的区别：不分配 Java 数组，配合缓冲池可消除
+ * 每帧 width*height*3（1600×1300 约 6.2MB）的分配与 GC 压力。
+ *
+ * @return true 成功；false = 黑帧 / 几何非法 / 数组容量不足。
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_skyworth_faceid_core_NativeFrameReader_nativeReadHardwareBufferRgbInto(
+    JNIEnv *env, jclass /*clazz*/,
+    jobject hw_buffer, jint width, jint height, jbyteArray out) {
+
+    if (out == nullptr || width <= 0 || height <= 0) return JNI_FALSE;
+
+    AHardwareBuffer *native_buf = AHardwareBuffer_fromHardwareBuffer(env, hw_buffer);
+    if (!native_buf) { LOGE("fromHB failed"); return JNI_FALSE; }
+
+    AHardwareBuffer_acquire(native_buf);
+
+    void *data = nullptr;
+    int ret = AHardwareBuffer_lock(native_buf,
+                                   AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                                   -1, nullptr, &data);
+    if (ret != 0) {
+        AHardwareBuffer_release(native_buf);
+        LOGE("lock failed: %d", ret);
+        return JNI_FALSE;
+    }
+
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(native_buf, &desc);
+    const int srcStrideBytes = hbRowStrideBytes(desc);
+
+    int rows = height;
+    if (srcStrideBytes <= 0) {
+        AHardwareBuffer_unlock(native_buf, nullptr);
+        AHardwareBuffer_release(native_buf);
+        LOGE("bad geometry: %dx%d stride=%d", width, height, srcStrideBytes);
+        return JNI_FALSE;
+    }
+    if (static_cast<unsigned int>(rows) > desc.height) {
+        LOGW("requested %d rows but buffer height=%u, clamping", rows, desc.height);
+        rows = static_cast<int>(desc.height);
+    }
+
+    const uint8_t *src = static_cast<const uint8_t *>(data);
+
+    // 黑帧检测（写入前判断，避免白做一次转换）
+    bool is_black = true;
+    const int cy = rows / 2;
+    const int cx = width / 2;
+    for (int dy = -1; dy <= 1 && is_black; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            const int row = cy + dy;
+            const int col = cx + dx;
+            if (row < 0 || row >= rows || col < 0 || col >= width) continue;
+            const uint8_t *p = src + static_cast<size_t>(row) * srcStrideBytes +
+                               static_cast<size_t>(col) * 2;
+            if (p[1] > 10) { is_black = false; break; }
+        }
+    }
+    if (is_black) {
+        AHardwareBuffer_unlock(native_buf, nullptr);
+        AHardwareBuffer_release(native_buf);
+        LOGW("black frame detected %dx%d, dropping", width, height);
+        return JNI_FALSE;
+    }
+
+    const jsize need = static_cast<jsize>(width) * height * 3;
+    if (env->GetArrayLength(out) < need) {
+        AHardwareBuffer_unlock(native_buf, nullptr);
+        AHardwareBuffer_release(native_buf);
+        LOGE("out too small: need=%d cap=%d", need, env->GetArrayLength(out));
+        return JNI_FALSE;
+    }
+
+    // Critical 访问：直接拿到调用方复用数组的连续内存，零拷贝写入。
+    auto *dst = static_cast<uint8_t *>(env->GetPrimitiveArrayCritical(out, nullptr));
+    if (!dst) {
+        AHardwareBuffer_unlock(native_buf, nullptr);
+        AHardwareBuffer_release(native_buf);
+        return JNI_FALSE;
+    }
+
+    // gralloc 不可缓存：先整块拷到普通内存再 NEON 转换（见上方说明）。
+    const size_t rowBytes = static_cast<size_t>(width) * 2;
+    const size_t total = rowBytes * static_cast<size_t>(rows);
+    thread_local uint8_t *t_scratch = nullptr;
+    thread_local size_t t_scratch_size = 0;
+    if (t_scratch_size < total) {
+        free(t_scratch);
+        t_scratch = static_cast<uint8_t *>(malloc(total));
+        t_scratch_size = t_scratch ? total : 0;
+    }
+
+    const uint8_t *cached = src;
+    if (t_scratch != nullptr) {
+        if (srcStrideBytes == static_cast<int>(rowBytes)) {
+            memcpy(t_scratch, src, total);
+        } else {
+            for (int y = 0; y < rows; ++y) {
+                memcpy(t_scratch + static_cast<size_t>(y) * rowBytes,
+                       src + static_cast<size_t>(y) * srcStrideBytes, rowBytes);
+            }
+        }
+        cached = t_scratch;
+    }
+
+    uyvyToRgb888(cached, static_cast<int>(rowBytes), dst, width, rows);
+
+    env->ReleasePrimitiveArrayCritical(out, dst, 0);
+    AHardwareBuffer_unlock(native_buf, nullptr);
+    AHardwareBuffer_release(native_buf);
+    return JNI_TRUE;
+}
+
 }

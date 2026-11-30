@@ -94,7 +94,7 @@ val targetSdkVersion: Int by extra(29)
 // 1.1.x：结果协议重构为 TLV 字段流（FaceResult + 稳定字段 ID + CORE/STANDARD/DEBUG
 //         分层输出），标定状态支持 export/import JSON。
 // 1.1.1：SDK 导出 FaceProps.TIER_* 常量，新增 FaceResult.bytes()/eyePatch() 访问器。
-val faceSdkVersion: String by extra("1.2.7")
+val faceSdkVersion: String by extra("1.2.8")
 val aosp_car_lib: String by extra("com.android.car:lib")
 val aosp_car_lib_version: String by extra("1.0.6")
 val aosp_framework: String by extra("com.android:framework")

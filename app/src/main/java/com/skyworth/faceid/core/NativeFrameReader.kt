@@ -31,9 +31,24 @@ object NativeFrameReader {
     }
 
     /**
-     * 读取 HardwareBuffer 并转换为 RGB888。
+     * 读取 HardwareBuffer 并转换为 RGB888（写入调用方提供的复用数组）。
      *
-     * @return RGB888 数据（width*height*3 字节）；黑帧或失败返回 null。
+     * @param out 目标缓冲（长度须 ≥ width*height*3），由 [RgbFramePool] 复用
+     * @return true 成功；false = 黑帧/几何非法/容量不足
+     */
+    fun readHardwareBufferRgb(
+        hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray
+    ): Boolean {
+        return try {
+            nativeReadHardwareBufferRgbInto(hwBuffer, width, height, out)
+        } catch (e: Exception) {
+            Log.w(TAG, "readHardwareBufferRgb error", e)
+            false
+        }
+    }
+
+    /**
+     * 读取 HardwareBuffer 并转换为 RGB888（返回新数组；保留给旧调用方）。
      */
     fun readHardwareBufferRgb(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
         return try {
@@ -43,6 +58,10 @@ object NativeFrameReader {
             null
         }
     }
+
+    private external fun nativeReadHardwareBufferRgbInto(
+        hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray
+    ): Boolean
 
     private external fun nativeReadHardwareBufferRgb(
         hwBuffer: HardwareBuffer, width: Int, height: Int

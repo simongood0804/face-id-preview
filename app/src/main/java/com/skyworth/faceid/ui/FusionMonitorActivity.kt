@@ -520,8 +520,8 @@ class FusionMonitorActivity : AppCompatActivity() {
     }
 
     /** JNI 帧读取（复用 NativeFrameReader 公共能力）。 */
-    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height)
+    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 
     companion object {
