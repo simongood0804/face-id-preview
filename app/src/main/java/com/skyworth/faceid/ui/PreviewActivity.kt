@@ -535,8 +535,17 @@ class PreviewActivity : AppCompatActivity() {
 
             val faceId = result.faceId
             val enrolledTotal = mEnrollmentManager?.getCount() ?: 0
-            val displayText = getString(R.string.face_id_label) + " " + faceId +
-                    " (${String.format("%.1f", result.confidence * 100)}%)" +
+            val simText = if (result.matchSimilarity >= 0f) {
+                " (相似度 ${String.format("%.1f", result.matchSimilarity * 100)}%)"
+            } else ""
+            // 各类状态统一显示中文，避免界面出现英文标识
+            val faceIdShow = when (faceId) {
+                "unregistered" -> "未录入"
+                "detected" -> "检测到人脸"
+                "spoof" -> "疑似假脸"
+                else -> faceId
+            }
+            val displayText = getString(R.string.face_id_label) + " " + faceIdShow + simText +
                     " | 已录入: $enrolledTotal"
             mFaceIdText.text = displayText
 
@@ -556,6 +565,7 @@ class PreviewActivity : AppCompatActivity() {
                         type = overlayType,
                         confidence = result.confidence,
                         label = if (isNamed) faceId else null,
+                        similarity = if (isNamed) result.matchSimilarity else -1f,
                         keypoints = result.keypoints,
                         denseLandmarks = result.landmarks,
                         pitch = result.headposePitch,

@@ -271,14 +271,20 @@ class FusionMonitorActivity : AppCompatActivity() {
         }
         // faceId 语义：detected(未录入)/spoof(疑似假脸)/unregistered(有效未录入)/姓名
         val displayName = when (faceId) {
-            "detected" -> "未录入人脸"
-            "spoof" -> "疑似活体攻击 (spoof)"
-            "unregistered" -> "有效人脸（未录入）"
+            "detected" -> "检测到人脸"
+            "spoof" -> "疑似假脸"
+            "unregistered" -> "未录入"
             else -> faceId
         }
         mRecResult.text = getString(R.string.fusion_rec_face, displayName)
-        mRecConfidence.text = getString(R.string.fusion_rec_conf,
-            String.format("%.1f%%", result.confidence * 100f))
+        // 置信度（检测）与相似度（比对）同时展示；未匹配时相似度显示 --
+        val simText = if (result.matchSimilarity >= 0f) {
+            String.format("%.1f%%", result.matchSimilarity * 100f)
+        } else {
+            "--"
+        }
+        mRecConfidence.text = getString(R.string.fusion_rec_conf_sim,
+            String.format("%.1f%%", result.confidence * 100f), simText)
     }
 
     /** 疲劳面板（外部状态机判定的多级等级 + 实时开合度/眼嘴状态 + 双方案诊断）。 */
@@ -383,8 +389,9 @@ class FusionMonitorActivity : AppCompatActivity() {
     private fun updateBehaviorPanel(result: IFaceIDAlgorithm.FaceIDResult) {
         val rawClass = result.behaviorClass
 
-        // 无人脸/行为无效：共享状态机内部已复位，这里仅同步 UI 为"正常"
-        if (rawClass < 0f) {
+        // 无人脸：以人脸框为准（behaviorClass 在 YOLO11 检测模式下恒为 0，不能用于判断有效性）
+        // 共享状态机内部已复位，这里仅同步 UI 为"正常"
+        if (result.faceRect == null) {
             if (mLastBehaviorClass != -1) {
                 mLastBehaviorClass = -1
                 mBehaviorResult.text = getString(R.string.fusion_behavior_class,

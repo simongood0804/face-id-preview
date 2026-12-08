@@ -327,9 +327,9 @@ class FatigueActivity : AppCompatActivity() {
 
     private fun levelText(level: FatigueRule.Level): String = when (level) {
         FatigueRule.Level.NONE -> "正常"
-        FatigueRule.Level.LIGHT -> "轻度"
-        FatigueRule.Level.MODERATE -> "中度"
-        FatigueRule.Level.SEVERE -> "重度"
+        FatigueRule.Level.LIGHT -> "轻度疲劳"
+        FatigueRule.Level.MODERATE -> "中度疲劳"
+        FatigueRule.Level.SEVERE -> "重度疲劳"
     }
 
     /** JNI 帧读取（复用 NativeFrameReader）。 */

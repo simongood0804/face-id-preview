@@ -315,21 +315,32 @@ class FaceOverlayView @JvmOverloads constructor(
                 }
 
                 DRAW_MODE_RECOGNITION -> {
-                    // 人脸识别：仅人脸框 + 名称 + 置信度
+                    // 人脸识别：人脸框 + 两行信息（名称/相似度、置信度），绘制在框上方
                     val boxPaint = if (face.type == FaceType.DETECTED) mGreenPaint else mRedPaint
                     canvas.drawRect(left, top, right, bottom, boxPaint)
 
-                    val label = buildString {
+                    val nameLine = buildString {
                         append(face.label ?: when (face.type) {
-                            FaceType.DETECTED -> "detected"
-                            FaceType.SPOOF -> "spoof"
+                            FaceType.DETECTED -> "检测到人脸"
+                            FaceType.SPOOF -> "疑似假脸"
                         })
-                        append(" ${(face.confidence * 100).toInt()}%")
+                        if (face.similarity >= 0f) {
+                            append(" 相似度${(face.similarity * 100).toInt()}%")
+                        }
                     }
-                    val labelWidth = mLabelPaint.measureText(label)
+                    val confLine = "置信度${(face.confidence * 100).toInt()}%"
                     val labelHeight = mLabelPaint.textSize
-                    canvas.drawRect(left, top - labelHeight - 8, left + labelWidth + 12, top, mBgPaint)
-                    canvas.drawText(label, left + 6, top - 6, mLabelPaint)
+                    val lineGap = 2f
+                    val labelWidth = maxOf(
+                        mLabelPaint.measureText(nameLine),
+                        mLabelPaint.measureText(confLine)
+                    )
+                    val boxHeight = labelHeight * 2 + lineGap + 4f
+                    // 画在框上方；上方空间不足时画到框内顶部，避免超出画布
+                    val labelTop = if (top - boxHeight - 4f >= 0f) top - boxHeight - 4f else top
+                    canvas.drawRect(left, labelTop, left + labelWidth + 12, labelTop + boxHeight, mBgPaint)
+                    canvas.drawText(nameLine, left + 6, labelTop + labelHeight, mLabelPaint)
+                    canvas.drawText(confLine, left + 6, labelTop + labelHeight * 2 + lineGap, mLabelPaint)
                 }
 
                 DRAW_MODE_FATIGUE -> {
@@ -744,7 +755,9 @@ class FaceOverlayView @JvmOverloads constructor(
          * 每项 = [x1, y1, x2, y2]（原图像素坐标）+ 类别 + 置信度。
          * 为空表示该帧未检出（或未启用 BEHAVIOR 节点）。
          */
-        val behaviorDets: List<BehaviorDet>? = null
+        val behaviorDets: List<BehaviorDet>? = null,
+        /** 人脸比对相似度（0.0~1.0）；-1 表示无有效比对结果（未识别/未录入）。 */
+        val similarity: Float = -1f
     ) {
         /**
          * 单个行为检测目标。

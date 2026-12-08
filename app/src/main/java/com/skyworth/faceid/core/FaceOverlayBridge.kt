@@ -43,6 +43,12 @@ class FaceOverlayBridge(
     /** 功能模块分区。 */
     enum class Module { RECOGNITION, FATIGUE, DISTRACTION, BEHAVIOR, FUSION }
 
+    /** 连续无人脸帧计数（画框防抖，与各页面文本防抖同口径）。 */
+    private var mNoFaceCount = 0
+
+    /** 清框所需的连续无人脸帧数（≈5×48ms ≈ 240ms，避免单帧漏检导致画面闪烁）。 */
+    private val FACE_HIDE_THRESHOLD = 5
+
     /**
      * 更新裁剪窗口（黄色采样框）。
      * @param frameProcessor 算法帧处理器（提供裁剪偏移）。
@@ -83,9 +89,14 @@ class FaceOverlayBridge(
     ) {
         val rect = result.faceRect
         if (rect == null) {
-            overlayView.clearFaces()
+            // 无人脸防抖：连续 N 帧无结果才清框，单帧漏检时保持上一帧画面
+            mNoFaceCount++
+            if (mNoFaceCount >= FACE_HIDE_THRESHOLD) {
+                overlayView.clearFaces()
+            }
             return
         }
+        mNoFaceCount = 0
 
         // 按模块设置绘制模式（FACEP-011 功能划分：只画本模块关注内容）
         overlayView.drawMode = when (module) {
@@ -164,7 +175,15 @@ class FaceOverlayBridge(
                 rect = rect,
                 type = overlayType,
                 confidence = result.confidence,
-                label = if (isNamed) faceId else null
+                // 已识别显示姓名；其余状态一律用中文，不显示英文标识
+                label = when {
+                    isNamed -> faceId
+                    faceId == "unregistered" -> "未录入"
+                    faceId == "detected" -> "检测到人脸"
+                    faceId == "spoof" -> "疑似假脸"
+                    else -> null
+                },
+                similarity = if (isNamed) result.matchSimilarity else -1f
             )
 
             Module.FATIGUE -> FaceOverlayView.FaceBox(
