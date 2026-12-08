@@ -9,7 +9,7 @@ package com.skyworth.faceid.behavior
  *
  * 判定口径（默认值，符合 GB/T 41797 对行为响应的要求）：
  * - 抽烟：连续 ≥ [smokingEnterMs]（默认 2000ms）确认；确认后中断 ≤ [smokingExitMs] 不清除；
- * - 打电话：连续 ≥ [phoneEnterMs]（默认 3000ms）确认；确认后中断 ≤ [phoneExitMs] 不清除。
+ * - 打电话：连续 ≥ [phoneEnterMs]（默认 2000ms）确认；确认后中断 ≤ [phoneExitMs] 不清除。
  *
  * 四个延时均**可运行时调整**（0 ~ [MAX_DELAY_MS]），用于调试与现场标定：
  * - 进入延时为 0 表示**不延时**，当帧即确认（等价于不做时序确认，退回 SDK 逐帧结果）；
@@ -46,8 +46,8 @@ class BehaviorStateMachine(
         /** 抽烟进入延时默认值（GB/T 41797：抽烟 ≥2s）。 */
         const val DEFAULT_SMOKING_ENTER_MS = 2000L
 
-        /** 打电话进入延时默认值（GB/T 41797：打电话 ≥3s）。 */
-        const val DEFAULT_PHONE_ENTER_MS = 3000L
+        /** 打电话进入延时默认值（按产品要求取 2s，与抽烟一致；GB/T 41797 建议 ≥3s）。 */
+        const val DEFAULT_PHONE_ENTER_MS = 2000L
 
         /** 退出宽限默认值（与 DistractionStateMachine.CLEAR_MS 一致，远小于 GB/T 1.5s 响应要求）。 */
         const val DEFAULT_EXIT_MS = 500L

@@ -341,6 +341,30 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     override fun addEnrolledFace(name: String, emb: FloatArray): Boolean =
         mEnrollmentManager?.addEnrolledFace(name, emb) ?: false
 
+    override fun addEnrolledFace(name: String): Boolean =
+        mEnrollmentManager?.addEnrolledFace(name) ?: false
+
+    override fun startSlotCapture(slot: Int): Boolean =
+        mEnrollmentManager?.startSlotCapture(slot) ?: false
+
+    override fun cancelSlotCapture() {
+        mEnrollmentManager?.cancelSlotCapture()
+    }
+
+    override fun isSlotCaptured(slot: Int): Boolean =
+        mEnrollmentManager?.isSlotCaptured(slot) ?: false
+
+    override fun capturedSlotCount(): Int = mEnrollmentManager?.capturedSlotCount() ?: 0
+
+    override fun isAllSlotsCaptured(): Boolean =
+        mEnrollmentManager?.isAllSlotsCaptured() ?: false
+
+    override fun lastFinishedSlot(): Int = mEnrollmentManager?.lastFinishedSlot() ?: -1
+
+    override fun finishedCounter(): Int = mEnrollmentManager?.finishedCounter() ?: 0
+
+    override fun slotCaptureFrames(): Int = mEnrollmentManager?.slotCaptureFrames() ?: 0
+
     override fun deleteFace(name: String): Boolean =
         mEnrollmentManager?.deleteFace(name) ?: false
 
@@ -671,7 +695,9 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     eyeMouthLocalValid = validEst != null,
                     eyeOpenScore = eyeVerdict?.second?.first ?: -1f,
                     eyeClosedScore = eyeVerdict?.second?.second ?: -1f,
-                    mouthOpenRatioSdk = r.mouthOpenRatio
+                    mouthOpenRatioSdk = r.mouthOpenRatio,
+                    // 已确认身份的相似度（与显示姓名同源；无确认身份时为 -1）
+                    matchSimilarity = enrollMgr?.confirmedSimilarity() ?: -1f
                 )
             } else {
                 // 减少刷屏：无人脸仅在状态转换时打印一次（连续无人脸不刷）

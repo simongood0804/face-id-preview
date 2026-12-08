@@ -218,7 +218,12 @@ interface IFaceIDAlgorithm {
         /** 算法给出的睁眼置信度（OPEN_EYE 的最高分），未检出为 -1。 */
         val eyeOpenScore: Float = -1f,
         /** 算法给出的张嘴度量（AAR FaceResult.mouthOpenRatio，SDK 内部标定）。 */
-        val mouthOpenRatioSdk: Float = 0f
+        val mouthOpenRatioSdk: Float = 0f,
+        /**
+         * 人脸比对的余弦相似度（本帧与已录入库的最高相似度，0.0~1.0）。
+         * -1 表示本帧无有效比对结果（库为空 / 人脸过小 / 无人脸）。
+         */
+        val matchSimilarity: Float = -1f
     ) {
         /** 头部姿态 6D 旋转（防御性拷贝，null 保持 null）。 */
         val headPose6dSafe: FloatArray? = headPose6d?.copyOf()
@@ -401,6 +406,45 @@ interface IFaceIDAlgorithm {
      * @return 成功返回 true；空名/重名返回 false
      */
     fun addEnrolledFace(name: String, emb: FloatArray): Boolean = false
+
+    // ------------------------------------------------------------
+    // FACEP-012：多角度录入（前 / 左 / 右，各存一个模板）
+    // ------------------------------------------------------------
+
+    /**
+     * 开始采集指定角度的多帧模板。
+     *
+     * @param slot 角度槽位（0=前 / 1=左 / 2=右）
+     * @return 成功进入采集返回 true；非录入态、槽位非法或该角度已采集返回 false
+     */
+    fun startSlotCapture(slot: Int): Boolean = false
+
+    /** 取消当前角度的采集。 */
+    fun cancelSlotCapture() {}
+
+    /** 指定角度是否已采集完成。 */
+    fun isSlotCaptured(slot: Int): Boolean = false
+
+    /** 已采集完成的角度数量（0~3）。 */
+    fun capturedSlotCount(): Int = 0
+
+    /** 前 / 左 / 右三个角度是否全部采集完成（可弹框命名）。 */
+    fun isAllSlotsCaptured(): Boolean = false
+
+    /** 最近一次完成采集的角度；-1 表示本轮尚无完成。 */
+    fun lastFinishedSlot(): Int = -1
+
+    /** 采集完成事件计数，每完成一个角度 +1（重复采集同一角度也会递增）。 */
+    fun finishedCounter(): Int = 0
+
+    /** 单个角度采集的目标帧数（供 UI 展示进度）。 */
+    fun slotCaptureFrames(): Int = 0
+
+    /**
+     * 保存当前已采集的多角度模板。
+     * @return 成功返回 true；空名/重名、或尚无角度采集完成返回 false
+     */
+    fun addEnrolledFace(name: String): Boolean = false
 
     /** 删除一个已录入的人脸。返回是否成功删除。 */
     fun deleteFace(name: String): Boolean = false
