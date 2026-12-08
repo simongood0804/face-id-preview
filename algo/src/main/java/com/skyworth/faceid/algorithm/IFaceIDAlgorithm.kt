@@ -180,7 +180,50 @@ interface IFaceIDAlgorithm {
         /** 行为类别（AAR FaceResult.behaviorClass=reserved[19]，需 flags&BEHAVIOR；算法定义：0=normal、1=smoking、2=phone）。 */
         val behaviorClass: Float = 0f,
         /** 行为类别概率分布（AAR FaceResult.behaviorProbs=reserved[20..22]：P(normal)/P(smoking)/P(phone)）。 */
-        val behaviorProbs: FloatArray? = null
+        val behaviorProbs: FloatArray? = null,
+        // ===== face-sdk 1.0.6 新增字段（行为目标检测 + 眼嘴开合度，仅透传）=====
+        /**
+         * 行为检测框（AAR FaceResult.behaviorDetBoxes），形状 [count][4]，
+         * 每行 `[x1, y1, x2, y2]` 像素坐标。仅在 behaviorMode == BEHAVIOR_MODE_DET 时有效。
+         */
+        val behaviorDetBoxes: Array<FloatArray>? = null,
+        /** 行为检测置信度（AAR FaceResult.behaviorDetScores），长度 = behaviorDetCount。 */
+        val behaviorDetScores: FloatArray? = null,
+        /**
+         * 行为检测类别（AAR FaceResult.behaviorDetClasses），长度 = behaviorDetCount。
+         * 取值见 [BehaviorDetClass]：0=睁眼、1=闭眼、2=抽烟、3=打电话。
+         */
+        val behaviorDetClasses: IntArray? = null,
+        /** 本帧检测到的行为目标数量（AAR FaceResult.behaviorDetCount，0 表示无目标或非 DET 模式）。 */
+        val behaviorDetCount: Int = 0,
+        /**
+         * 当前行为模式（AAR FaceResult.behaviorMode）：
+         * 0 = ROI 分类（[BEHAVIOR_MODE_ROI_CLS]，输出 behaviorClass/behaviorProbs）；
+         * 1 = 目标检测（[BEHAVIOR_MODE_DET]，输出 behaviorDet*）。
+         */
+        val behaviorMode: Int = 0,
+
+        // ===== 双方案对比（临时，用于实测哪套眼嘴判定更准；确认后可移除）=====
+        /**
+         * **本地方案**（68 点 EAR/MAR + 动态校准）判定的睁眼状态。
+         * 与 [eyeOpen]（算法方案）对照用；valid=false 时无意义。
+         */
+        val eyeOpenLocal: Boolean = true,
+        /** **本地方案**判定的张嘴状态，与 [mouthOpen]（算法方案）对照用。 */
+        val mouthOpenLocal: Boolean = false,
+        /** 本地 EAR/MAR 是否有有效估计（眼睑/嘴部区域齐全）。false 时 [eyeOpenLocal]/[mouthOpenLocal] 为兜底值。 */
+        val eyeMouthLocalValid: Boolean = false,
+        /** 算法给出的闭眼置信度（behaviorDetClasses 中 CLOSED_EYE 的最高分），未检出为 -1。 */
+        val eyeClosedScore: Float = -1f,
+        /** 算法给出的睁眼置信度（OPEN_EYE 的最高分），未检出为 -1。 */
+        val eyeOpenScore: Float = -1f,
+        /** 算法给出的张嘴度量（AAR FaceResult.mouthOpenRatio，SDK 内部标定）。 */
+        val mouthOpenRatioSdk: Float = 0f,
+        /**
+         * 人脸比对的余弦相似度（本帧与已录入库的最高相似度，0.0~1.0）。
+         * -1 表示本帧无有效比对结果（库为空 / 人脸过小 / 无人脸）。
+         */
+        val matchSimilarity: Float = -1f
     ) {
         /** 头部姿态 6D 旋转（防御性拷贝，null 保持 null）。 */
         val headPose6dSafe: FloatArray? = headPose6d?.copyOf()
@@ -364,6 +407,45 @@ interface IFaceIDAlgorithm {
      */
     fun addEnrolledFace(name: String, emb: FloatArray): Boolean = false
 
+    // ------------------------------------------------------------
+    // FACEP-012：多角度录入（前 / 左 / 右，各存一个模板）
+    // ------------------------------------------------------------
+
+    /**
+     * 开始采集指定角度的多帧模板。
+     *
+     * @param slot 角度槽位（0=前 / 1=左 / 2=右）
+     * @return 成功进入采集返回 true；非录入态、槽位非法或该角度已采集返回 false
+     */
+    fun startSlotCapture(slot: Int): Boolean = false
+
+    /** 取消当前角度的采集。 */
+    fun cancelSlotCapture() {}
+
+    /** 指定角度是否已采集完成。 */
+    fun isSlotCaptured(slot: Int): Boolean = false
+
+    /** 已采集完成的角度数量（0~3）。 */
+    fun capturedSlotCount(): Int = 0
+
+    /** 前 / 左 / 右三个角度是否全部采集完成（可弹框命名）。 */
+    fun isAllSlotsCaptured(): Boolean = false
+
+    /** 最近一次完成采集的角度；-1 表示本轮尚无完成。 */
+    fun lastFinishedSlot(): Int = -1
+
+    /** 采集完成事件计数，每完成一个角度 +1（重复采集同一角度也会递增）。 */
+    fun finishedCounter(): Int = 0
+
+    /** 单个角度采集的目标帧数（供 UI 展示进度）。 */
+    fun slotCaptureFrames(): Int = 0
+
+    /**
+     * 保存当前已采集的多角度模板。
+     * @return 成功返回 true；空名/重名、或尚无角度采集完成返回 false
+     */
+    fun addEnrolledFace(name: String): Boolean = false
+
     /** 删除一个已录入的人脸。返回是否成功删除。 */
     fun deleteFace(name: String): Boolean = false
 
@@ -375,4 +457,36 @@ interface IFaceIDAlgorithm {
      * 默认返回空集；实现可返回异兽名等候选。
      */
     fun defaultNameCandidates(): List<String> = emptyList()
+
+    /**
+     * 切换眼睛/嘴巴判定来源（方案对比用）。
+     *
+     * @param useLocal `true` = 本地 68 点几何（EAR/MAR + 动态校准）；
+     *                 `false` = 算法输出（face-sdk 1.0.6 YOLO11 四类检测 + SDK mouthOpen）。
+     *
+     * 默认空实现，供不支持该开关的实现忽略。
+     */
+    fun setLocalEyeMouthEnabled(useLocal: Boolean) {
+        // 默认忽略
+    }
+
+    companion object {
+        /** 行为模式：ROI 分类（输出 behaviorClass / behaviorProbs）。对应 AAR BEHAVIOR_MODE_ROI_CLS=0。 */
+        const val BEHAVIOR_MODE_ROI_CLS = 0
+
+        /** 行为模式：目标检测（输出 behaviorDet*，可同时给出多个目标的框与类别）。对应 AAR BEHAVIOR_MODE_DET=1。 */
+        const val BEHAVIOR_MODE_DET = 1
+
+        /** 行为检测类别：睁眼。对应 AAR BEHAVIOR_DET_OPEN_EYE=0。 */
+        const val BEHAVIOR_DET_OPEN_EYE = 0
+
+        /** 行为检测类别：闭眼。对应 AAR BEHAVIOR_DET_CLOSED_EYE=1。 */
+        const val BEHAVIOR_DET_CLOSED_EYE = 1
+
+        /** 行为检测类别：抽烟。对应 AAR BEHAVIOR_DET_SMOKING=2。 */
+        const val BEHAVIOR_DET_SMOKING = 2
+
+        /** 行为检测类别：打电话。对应 AAR BEHAVIOR_DET_PHONE=3。 */
+        const val BEHAVIOR_DET_PHONE = 3
+    }
 }

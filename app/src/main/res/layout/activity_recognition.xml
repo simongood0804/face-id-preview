@@ -144,6 +144,45 @@
         app:layout_constraintBottom_toTopOf="@id/btn_clear_dump"
         app:layout_constraintStart_toStartOf="parent" />
 
+    <!-- FACEP-012：多角度录入引导按钮（前 / 左 / 右），录入模式显示 -->
+    <LinearLayout
+        android:id="@+id/layout_enroll_slots"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp"
+        android:orientation="horizontal"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <Button
+            android:id="@+id/btn_enroll_slot_front"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginEnd="6dp"
+            android:minWidth="120dp"
+            android:text="@string/enroll_slot_front"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_enroll_slot_left"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginEnd="6dp"
+            android:minWidth="120dp"
+            android:text="@string/enroll_slot_left"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_enroll_slot_right"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:minWidth="120dp"
+            android:text="@string/enroll_slot_right"
+            android:textSize="14sp" />
+    </LinearLayout>
+
     <!-- FACEP-012：开始录入按钮（右下角） -->
     <Button
         android:id="@+id/btn_start_enroll"

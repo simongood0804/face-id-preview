@@ -54,6 +54,9 @@ class BehaviorMonitorActivity : AppCompatActivity() {
     /** 最近一次**确认后**的行为类别（仅变化时更新 UI，避免每帧刷；-1=未初始化）。 */
     private var mLastBehaviorClass = -1
 
+    /** 连续无人脸帧计数（文本防抖，与画框防抖同口径）。 */
+    private var mNoFaceCount = 0
+
     // ---- 时序延时控件（4 个：吸烟/打电话 × 进入/退出）----
     private lateinit var mTvSmokeEnter: TextView
     private lateinit var mTvSmokeExit: TextView
@@ -216,7 +219,7 @@ class BehaviorMonitorActivity : AppCompatActivity() {
      * 解析行为监测结果，更新状态提示。
      *
      * **时序判定来自共享层**（FACEP-019）：[AlgoSession] 在算法结果入口已用统一的行为
-     * 状态机完成确认（抽烟 ≥2s / 打电话 ≥3s + 防抖），本页只读取
+     * 状态机完成确认（抽烟 ≥2s / 打电话 ≥2s + 防抖），本页只读取
      * [AlgoSession.lastBehaviorClass] 展示，**不再自持状态机**，因此与融合监测等页面
      * 判定口径天然一致。
      *
@@ -226,32 +229,41 @@ class BehaviorMonitorActivity : AppCompatActivity() {
         // 画人脸框（仅框，不依赖行为类别）
         drawFaceBox(result)
 
-        val rawClass = result.behaviorClass
-        if (rawClass < 0f) {
-            // 无人脸/行为无效：共享状态机内部已复位，这里仅同步 UI 为"正常"
+        // face-sdk 1.0.6：行为结果来自 behaviorDetClasses（检测模式），旧 behaviorClass 在
+        // 检测模式下恒为 0，不能用于判断"无人脸/无效"。这里以"是否检出人脸框"为准。
+        val hasFace = result.faceRect != null
+        if (!hasFace) {
+            // 无人脸防抖：连续 N 帧无人脸才回落"正常"，单帧漏检保持上一帧显示
+            mNoFaceCount++
+            if (mNoFaceCount < FACE_HIDE_THRESHOLD) return
+            // 共享状态机内部已复位，这里仅同步 UI 为"正常"
             if (mLastBehaviorClass != -1) {
                 mLastBehaviorClass = -1
                 mStatusText.text = getString(R.string.behavior_normal)
             }
             return
         }
+        mNoFaceCount = 0
 
-        // 读取共享层时序确认结果
+        // 读取共享层时序确认结果（共享层已按 behaviorDetClasses 聚合）
         val confirmed = mAlgoSession?.lastBehaviorClass ?: BehaviorStateMachine.CLASS_NORMAL
         if (confirmed == mLastBehaviorClass) return
         mLastBehaviorClass = confirmed
 
-        // 类别变化时打印完整行为结果（含概率分布与当前生效延时），便于核对算法与实际判定
-        val probs = result.behaviorProbsSafe
+        // 类别变化时打印完整行为结果（含检测明细与当前生效延时），便于核对算法与实际判定
         val d = mAlgoSession?.behaviorDelaysSnapshot()
-        Log.i(TAG, "behavior: raw=${rawClass.toInt()} confirmed=$confirmed " +
+        val detDesc = if (result.behaviorDetCount > 0) {
+            val cls = result.behaviorDetClasses
+            val sc = result.behaviorDetScores
+            (0 until result.behaviorDetCount).joinToString(prefix = "[", postfix = "]") { i ->
+                "c${cls?.getOrNull(i) ?: -1}:${"%.2f".format(sc?.getOrNull(i) ?: 0f)}"
+            }
+        } else "none"
+        Log.i(TAG, "behavior: mode=${result.behaviorMode} detCnt=${result.behaviorDetCount} " +
+                "dets=$detDesc confirmed=$confirmed " +
                 "source=AlgoSession " +
                 "delays=[smoke in=${d?.get(0)}ms out=${d?.get(1)}ms, " +
-                "phone in=${d?.get(2)}ms out=${d?.get(3)}ms] " +
-                (probs?.let {
-                    "probs=[normal=%.2f smoking=%.2f phone=%.2f]".format(
-                        it.getOrElse(0) { 0f }, it.getOrElse(1) { 0f }, it.getOrElse(2) { 0f })
-                } ?: "probs=null"))
+                "phone in=${d?.get(2)}ms out=${d?.get(3)}ms]")
 
         val text = when (confirmed) {
             BehaviorStateMachine.CLASS_SMOKING -> getString(R.string.behavior_smoking)
@@ -299,6 +311,9 @@ class BehaviorMonitorActivity : AppCompatActivity() {
     companion object {
         /** 行为监测模块的算法流程（阶段二：行为识别 flag）。 */
         private val BEHAVIOR_FLAG = atlas.face.sdk.FaceFlag.BEHAVIOR
+
+        /** 无人脸防抖：连续无结果帧数达到该值才切换显示（≈5×48ms ≈ 240ms）。 */
+        private const val FACE_HIDE_THRESHOLD = 5
 
         /** 延时滑块每档粒度：100ms。 */
         private const val STEP_MS = 100L

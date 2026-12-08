@@ -52,16 +52,17 @@ class FatigueStateMachine(
     /**
      * 更新一帧，返回当前疲劳等级与诊断信息。
      *
-     * @param eyeOpenRatio 眼睛连续开合度（0~1，1=全睁）
-     * @param mouthOpenRatio 嘴部连续开合度（0~1，1=全张）
+     * @param eyeOpen 眼睛睁开状态（0/1，1=睁眼；face-sdk 1.0.6 算法输出）
+     * @param mouthOpen 张嘴状态（0/1，1=张嘴；face-sdk 1.0.6 算法输出）
      * @param hasFace 是否检测到人脸
      * @param nowMs 当前时刻（ms，单调递增）
      */
-    fun update(eyeOpenRatio: Float, mouthOpenRatio: Float, hasFace: Boolean, nowMs: Long): FatigueOutput {
+    fun update(eyeOpen: Float, mouthOpen: Float, hasFace: Boolean, nowMs: Long): FatigueOutput {
         // 1. 事件检测：新结束的闭眼/哈欠事件入池。
         //    无人脸期间不累计事件（onFrame 仍重置边沿状态，但产出的"最后一段闭眼/张嘴"
         //    事件不入池——无人脸时其时长会随 nowMs 虚高，且无人脸应视为复位，不入统计）。
-        val newEvents = detector.onFrame(eyeOpenRatio, mouthOpenRatio, hasFace, nowMs)
+        //    eyeOpen/mouthOpen 为算法输出的布尔状态（1=睁眼/张嘴，0=闭眼/闭嘴），见 1.0.6 说明。
+        val newEvents = detector.onFrame(eyeOpen, mouthOpen, hasFace, nowMs)
         if (hasFace) {
             for (e in newEvents) events.add(nowMs to e)
         }
@@ -78,7 +79,7 @@ class FatigueStateMachine(
                 detector.reset() // 重置边沿/窗口状态，避免退出后旧闭眼/张嘴计时延续
             }
             lastNoFaceMs = noFaceMs
-            return output(eyeOpenRatio, mouthOpenRatio, nowMs)
+            return output(eyeOpen, mouthOpen, nowMs)
         } else {
             lastNoFaceStartMs = -1L
             lastNoFaceMs = 0L
@@ -97,7 +98,7 @@ class FatigueStateMachine(
             maybeDowngrade(nowMs)
         }
 
-        return output(eyeOpenRatio, mouthOpenRatio, nowMs)
+        return output(eyeOpen, mouthOpen, nowMs)
     }
 
     /** 从当前等级往更高等级找**最高** enter 满足的等级（返回 null 表示不升级）。

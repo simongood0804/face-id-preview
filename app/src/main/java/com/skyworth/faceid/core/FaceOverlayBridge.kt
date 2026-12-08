@@ -43,6 +43,12 @@ class FaceOverlayBridge(
     /** 功能模块分区。 */
     enum class Module { RECOGNITION, FATIGUE, DISTRACTION, BEHAVIOR, FUSION }
 
+    /** 连续无人脸帧计数（画框防抖，与各页面文本防抖同口径）。 */
+    private var mNoFaceCount = 0
+
+    /** 清框所需的连续无人脸帧数（≈5×48ms ≈ 240ms，避免单帧漏检导致画面闪烁）。 */
+    private val FACE_HIDE_THRESHOLD = 5
+
     /**
      * 更新裁剪窗口（黄色采样框）。
      * @param frameProcessor 算法帧处理器（提供裁剪偏移）。
@@ -83,9 +89,14 @@ class FaceOverlayBridge(
     ) {
         val rect = result.faceRect
         if (rect == null) {
-            overlayView.clearFaces()
+            // 无人脸防抖：连续 N 帧无结果才清框，单帧漏检时保持上一帧画面
+            mNoFaceCount++
+            if (mNoFaceCount >= FACE_HIDE_THRESHOLD) {
+                overlayView.clearFaces()
+            }
             return
         }
+        mNoFaceCount = 0
 
         // 按模块设置绘制模式（FACEP-011 功能划分：只画本模块关注内容）
         overlayView.drawMode = when (module) {
@@ -106,6 +117,38 @@ class FaceOverlayBridge(
      */
     fun clearFaces() {
         overlayView.clearFaces()
+    }
+
+    /**
+     * 把算法透传的 [IFaceIDAlgorithm.FaceIDResult.behaviorDetBoxes] 组装成可绘制的检测目标列表。
+     *
+     * face-sdk 1.0.6 的行为模型（YOLO11）输出多个小目标框（睁眼/闭眼/抽烟/打电话），
+     * 每个框带类别与置信度。数量以 `behaviorDetCount` 为准，各类数组长度为其上限。
+     *
+     * @return 检测目标列表；无检测（未启用 BEHAVIOR 或该帧未检出）时返回 null。
+     */
+    private fun buildBehaviorDets(
+        result: IFaceIDAlgorithm.FaceIDResult
+    ): List<FaceOverlayView.FaceBox.BehaviorDet>? {
+        val count = result.behaviorDetCount
+        if (count <= 0) return null
+        val boxes = result.behaviorDetBoxes ?: return null
+        val classes = result.behaviorDetClasses
+        val scores = result.behaviorDetScores
+        val n = minOf(count, boxes.size)
+        val out = ArrayList<FaceOverlayView.FaceBox.BehaviorDet>(n)
+        for (i in 0 until n) {
+            val b = boxes[i]
+            if (b == null || b.size < 4) continue
+            out.add(
+                FaceOverlayView.FaceBox.BehaviorDet(
+                    rect = android.graphics.RectF(b[0], b[1], b[2], b[3]),
+                    classId = classes?.getOrNull(i) ?: -1,
+                    score = scores?.getOrNull(i) ?: 0f
+                )
+            )
+        }
+        return out.ifEmpty { null }
     }
 
     /**
@@ -132,7 +175,15 @@ class FaceOverlayBridge(
                 rect = rect,
                 type = overlayType,
                 confidence = result.confidence,
-                label = if (isNamed) faceId else null
+                // 已识别显示姓名；其余状态一律用中文，不显示英文标识
+                label = when {
+                    isNamed -> faceId
+                    faceId == "unregistered" -> "未录入"
+                    faceId == "detected" -> "检测到人脸"
+                    faceId == "spoof" -> "疑似假脸"
+                    else -> null
+                },
+                similarity = if (isNamed) result.matchSimilarity else -1f
             )
 
             Module.FATIGUE -> FaceOverlayView.FaceBox(
@@ -169,11 +220,12 @@ class FaceOverlayBridge(
                 headDeviation = result.headDeviation
             )
 
-            // 行为监测：仅画框，只需 rect/type/confidence，其余默认
+            // 行为监测：人脸框 + 行为检测目标框（face-sdk 1.0.6，粉色绘制）
             Module.BEHAVIOR -> FaceOverlayView.FaceBox(
                 rect = rect,
                 type = overlayType,
-                confidence = result.confidence
+                confidence = result.confidence,
+                behaviorDets = buildBehaviorDets(result)
             )
 
             // 融合监测（FACEP-018）：预览仅绘制头朝向罗盘（Y 偏航 / P 俯仰）。

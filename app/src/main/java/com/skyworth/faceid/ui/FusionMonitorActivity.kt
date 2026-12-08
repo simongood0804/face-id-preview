@@ -8,6 +8,7 @@ import android.util.Log
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
 import com.skyworth.faceid.behavior.BehaviorStateMachine
 import com.skyworth.faceid.core.AlgoSession
@@ -50,6 +51,14 @@ class FusionMonitorActivity : AppCompatActivity() {
     private lateinit var mDistractionZone: TextView
     private lateinit var mBehaviorResult: TextView
 
+    // ===== 眼嘴双方案详细状态（与疲劳检测页一致） =====
+    private lateinit var mSourceHint: TextView
+    private lateinit var mSdkEye: TextView
+    private lateinit var mSdkMouth: TextView
+    private lateinit var mSdkDet: TextView
+    private lateinit var mLocalEye: TextView
+    private lateinit var mLocalMouth: TextView
+
     private var mAlgoSession: AlgoSession? = null
     private var mFrameSession: FrameSession? = null
     private var mBridge: FaceOverlayBridge? = null
@@ -91,6 +100,21 @@ class FusionMonitorActivity : AppCompatActivity() {
         mFatigueMouth = findViewById(R.id.tv_fatigue_mouth)
         mDistractionZone = findViewById(R.id.tv_distraction_zone)
         mBehaviorResult = findViewById(R.id.tv_behavior_result)
+
+        mSourceHint = findViewById(R.id.tv_source_hint)
+        mSdkEye = findViewById(R.id.tv_sdk_eye)
+        mSdkMouth = findViewById(R.id.tv_sdk_mouth)
+        mSdkDet = findViewById(R.id.tv_sdk_det)
+        mLocalEye = findViewById(R.id.tv_local_eye)
+        mLocalMouth = findViewById(R.id.tv_local_mouth)
+
+        // 眼嘴判定来源切换（与疲劳检测页共享 AlgoSession 状态，两页互相同步）
+        val swLocalEyeMouth = findViewById<SwitchCompat>(R.id.sw_local_eye_mouth)
+        swLocalEyeMouth.isChecked = AlgoSession.get().useLocalEyeMouth
+        swLocalEyeMouth.setOnCheckedChangeListener { _, isChecked ->
+            AlgoSession.get().useLocalEyeMouth = isChecked
+            Log.i(TAG, "switch local eye/mouth -> $isChecked")
+        }
 
         findViewById<Button>(R.id.btn_back_home).setOnClickListener {
             finish()
@@ -247,17 +271,23 @@ class FusionMonitorActivity : AppCompatActivity() {
         }
         // faceId 语义：detected(未录入)/spoof(疑似假脸)/unregistered(有效未录入)/姓名
         val displayName = when (faceId) {
-            "detected" -> "未录入人脸"
-            "spoof" -> "疑似活体攻击 (spoof)"
-            "unregistered" -> "有效人脸（未录入）"
+            "detected" -> "检测到人脸"
+            "spoof" -> "疑似假脸"
+            "unregistered" -> "未录入"
             else -> faceId
         }
         mRecResult.text = getString(R.string.fusion_rec_face, displayName)
-        mRecConfidence.text = getString(R.string.fusion_rec_conf,
-            String.format("%.1f%%", result.confidence * 100f))
+        // 置信度（检测）与相似度（比对）同时展示；未匹配时相似度显示 --
+        val simText = if (result.matchSimilarity >= 0f) {
+            String.format("%.1f%%", result.matchSimilarity * 100f)
+        } else {
+            "--"
+        }
+        mRecConfidence.text = getString(R.string.fusion_rec_conf_sim,
+            String.format("%.1f%%", result.confidence * 100f), simText)
     }
 
-    /** 疲劳面板（外部状态机判定的多级等级 + 实时开合度/眼嘴状态）。 */
+    /** 疲劳面板（外部状态机判定的多级等级 + 实时开合度/眼嘴状态 + 双方案诊断）。 */
     private fun updateFatiguePanel(result: IFaceIDAlgorithm.FaceIDResult,
                                    fatigueOut: FatigueStateMachine.FatigueOutput?) {
         val eyeText = if (result.eyeOpen) getString(R.string.fusion_eye_open)
@@ -271,7 +301,51 @@ class FusionMonitorActivity : AppCompatActivity() {
         // 疲劳等级：复用外部引擎(轻度/中度/重度/正常)的判定结果。
         val levelName = fatigueOut?.let { levelText(it.level) } ?: "正常"
         mFatigueLevel.text = getString(R.string.fusion_fatigue_level, levelName)
+
+        renderEyeMouthDetail(result, fatigueOut)
     }
+
+    /**
+     * 渲染"眼嘴双方案详细状态"（与疲劳检测页口径一致）。
+     *
+     * 算法方案取 face-sdk 1.0.6 透传字段（睁/闭眼置信度、mouthOpenRatio、检测计数），
+     * 本地方案取 68 点 EAR/MAR 归一化开合度。
+     */
+    private fun renderEyeMouthDetail(result: IFaceIDAlgorithm.FaceIDResult,
+                                     fatigueOut: FatigueStateMachine.FatigueOutput?) {
+        val useLocal = mAlgoSession?.useLocalEyeMouth ?: false
+        mSourceHint.text = if (useLocal) "当前生效：本地 68 点（EAR/MAR）"
+        else "当前生效：算法输出（SDK YOLO11）"
+
+        // 算法方案（透传字段）
+        mSdkEye.text = buildString {
+            append("算法 眼睛：").append(if (result.eyeOpen) "睁眼" else "闭眼")
+            append("  分[睁=").append(fmtScore(result.eyeOpenScore))
+            append(" 闭=").append(fmtScore(result.eyeClosedScore)).append(']')
+        }
+        mSdkMouth.text = "算法 嘴巴：${if (result.mouthOpen) "张嘴" else "闭嘴"}" +
+                "  ratio=${"%.2f".format(result.mouthOpenRatioSdk)}"
+        mSdkDet.text = "算法 检测：mode=${result.behaviorMode}" +
+                "  detCnt=${result.behaviorDetCount}" +
+                (if (result.behaviorDetCount > 0) "" else "（该帧未检出眼部目标）")
+
+        // 本地方案（68 点 EAR/MAR）
+        val localValid = result.eyeMouthLocalValid
+        mLocalEye.text = "本地 眼睛：" + when {
+            !localValid -> "无效"
+            result.eyeOpenLocal -> "睁眼"
+            else -> "闭眼"
+        } + "  开合度=${"%.2f".format(fatigueOut?.eyeOpenRatio ?: result.eyeOpenRatio)}"
+        mLocalMouth.text = "本地 嘴巴：" + when {
+            !localValid -> "无效"
+            result.mouthOpenLocal -> "张嘴"
+            else -> "闭嘴"
+        } + "  开合度=${"%.2f".format(fatigueOut?.mouthOpenRatio ?: result.mouthOpenRatio)}" +
+                if (localValid) "" else "（68 点不全）"
+    }
+
+    /** 置信度格式化：<0 表示该类别未检出。 */
+    private fun fmtScore(v: Float): String = if (v < 0f) "--" else "%.2f".format(v)
 
     /** 疲劳等级中文名（与独立疲劳模块 FatigueActivity 一致）。 */
     private fun levelText(level: FatigueRule.Level): String = when (level) {
@@ -315,8 +389,9 @@ class FusionMonitorActivity : AppCompatActivity() {
     private fun updateBehaviorPanel(result: IFaceIDAlgorithm.FaceIDResult) {
         val rawClass = result.behaviorClass
 
-        // 无人脸/行为无效：共享状态机内部已复位，这里仅同步 UI 为"正常"
-        if (rawClass < 0f) {
+        // 无人脸：以人脸框为准（behaviorClass 在 YOLO11 检测模式下恒为 0，不能用于判断有效性）
+        // 共享状态机内部已复位，这里仅同步 UI 为"正常"
+        if (result.faceRect == null) {
             if (mLastBehaviorClass != -1) {
                 mLastBehaviorClass = -1
                 mBehaviorResult.text = getString(R.string.fusion_behavior_class,

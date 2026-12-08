@@ -54,6 +54,9 @@ class DistractionActivity : AppCompatActivity() {
     /** 渲染器是否已设置（GLSurfaceView.setRenderer 仅能调用一次）。 */
     private var mRendererSet = false
 
+    /** 连续无人脸帧计数（文本防抖，与画框防抖同口径）。 */
+    private var mNoFaceCount = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_distraction)
@@ -190,10 +193,14 @@ class DistractionActivity : AppCompatActivity() {
             imgW, imgH)
 
         if (result.faceRect == null) {
+            // 无人脸防抖：连续 N 帧无人脸才回落"专注"，单帧漏检保持上一帧显示
+            mNoFaceCount++
+            if (mNoFaceCount < FACE_HIDE_THRESHOLD) return
             mDistractionText.setTextColor(0xFF00FF00.toInt())
             mDistractionText.setText(R.string.distraction_status_ok)
             return
         }
+        mNoFaceCount = 0
 
         if (distractActive) {
             mDistractionText.setTextColor(0xFFFF0000.toInt())
@@ -249,6 +256,9 @@ class DistractionActivity : AppCompatActivity() {
         /** 原始帧尺寸（DMS 摄像头），算法结果坐标基于此缩放显示。 */
         private const val ORIGINAL_WIDTH = 1600
         private const val ORIGINAL_HEIGHT = 1300
+
+        /** 无人脸防抖：连续无结果帧数达到该值才切换显示（≈5×48ms ≈ 240ms）。 */
+        private const val FACE_HIDE_THRESHOLD = 5
 
         /** 分心监测模块算法流程（检测 + 头姿坐标系 + 视线注意点 + 关键五点）。 */
         private val DISTRACTION_FLAG = atlas.face.sdk.FaceFlag.DETECTION or
