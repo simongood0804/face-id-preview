@@ -285,7 +285,7 @@ class PreviewActivity : AppCompatActivity() {
         mFrameDistributor = FrameDistributor(
             frameSource = controller,
             frameProcessor = fp,
-            readFrame = { hwBuffer, w, h -> readHardwareBuffer(hwBuffer, w, h) },
+            readFrame = { hwBuffer, w, h, out -> readHardwareBuffer(hwBuffer, w, h, out) },
             algorithmEnabled = { mAlgorithmEnabled }
         ).also { it.attach() }
     }
@@ -667,10 +667,10 @@ class PreviewActivity : AppCompatActivity() {
     }
 
     /**
-     * JNI 调用读取 HardwareBuffer UYVY 数据到 ByteArray（快速 memcpy）。
+     * JNI 调用读取 HardwareBuffer 并在 native 侧转为 RGB888（NEON）。
      * 帧读取能力公共化为 NativeFrameReader（FACEP-011）。
      */
-    private fun readHardwareBuffer(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    private fun readHardwareBuffer(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 }

@@ -152,6 +152,45 @@ class FaceOverlayBridge(
     }
 
     /**
+     * 组装左下角 6 罗盘的角度（**车辆系**口径，显示 Y+ 左 / P+ 抬头）。
+     *
+     * `[0]` = 头姿、`[1]` = 左眼、`[2]` = 右眼：
+     * - 头姿：`headDirYaw / headDirPitch`（SDK 车辆系头朝向方向角，
+     *   yaw 右+ → 取负为左+；pitch 低头- → 抬头+ 直接用）；
+     * - 眼部：算法层由 `gazeWorldDir` 换算的车辆系角度（无效眼 NaN → 罗盘 N/A）。
+     *
+     * 外参基准标定后，车辆系角度以标定姿态为 0 点，前后移动不再污染显示。
+     *
+     * @return first = yaw 数组、second = pitch 数组（长度均为 3）
+     */
+    private fun buildDialAngles(
+        result: IFaceIDAlgorithm.FaceIDResult
+    ): Pair<FloatArray, FloatArray> {
+        val headValid = result.headDirValid == 1f
+        val yaw = floatArrayOf(
+            if (headValid) -result.headDirYaw else Float.NaN,
+            Float.NaN,
+            Float.NaN
+        )
+        val pitch = floatArrayOf(
+            if (headValid) result.headDirPitch else Float.NaN,
+            Float.NaN,
+            Float.NaN
+        )
+        val eyeYaw = result.eyeGazeYaw
+        val eyePitch = result.eyeGazePitch
+        for (eye in 0 until 2) {
+            val eyeYawValue = eyeYaw?.getOrNull(eye)
+            val eyePitchValue = eyePitch?.getOrNull(eye)
+            if (eyeYawValue == null || !eyeYawValue.isFinite()) continue
+            if (eyePitchValue == null || !eyePitchValue.isFinite()) continue
+            yaw[1 + eye] = eyeYawValue
+            pitch[1 + eye] = eyePitchValue
+        }
+        return Pair(yaw, pitch)
+    }
+
+    /**
      * 按模块组装 FaceBox（只填充对应字段，其余用默认值 → 数据隔离）。
      *
      * @param rect 非空人脸框（由调用方解包）。
@@ -169,6 +208,9 @@ class FaceOverlayBridge(
         val overlayType = if (isNamed || faceId == "detected" || faceId == "unregistered")
             FaceOverlayView.FaceType.DETECTED
         else FaceOverlayView.FaceType.SPOOF
+
+        // 6 罗盘角度（仅 DISTRACTION 使用，按需计算一次）
+        val dialAngles = if (module == Module.DISTRACTION) buildDialAngles(result) else null
 
         return when (module) {
             Module.RECOGNITION -> FaceOverlayView.FaceBox(
@@ -201,9 +243,12 @@ class FaceOverlayBridge(
                 confidence = result.confidence,
                 // 5 关键点：分心需要绘制（头姿/视线箭头起点 + 紫色关键点）
                 keypoints = result.keypoints,
-                pitch = result.headposePitch,
-                yaw = result.headposeYaw,
-                roll = result.headposeRoll,
+                // 车辆系头姿角（外参基线标定后以标定姿态为 0 点）
+                pitch = if (result.headDirValid == 1f) result.headDirPitch
+                        else result.headposePitch,
+                yaw = if (result.headDirValid == 1f) result.headDirYaw
+                      else result.headposeYaw,
+                roll = result.headHwRot?.getOrNull(2) ?: result.headposeRoll,
                 gazeValid = result.gazeValid,
                 gazeYaw = result.gazeYaw,
                 gazePitch = result.gazePitch,
@@ -213,11 +258,22 @@ class FaceOverlayBridge(
                 // 头姿射线判定输出：视线 Z 轴高度（Y=680 交点高度）+ 分心点位
                 gazeZHeight = gazeZHeight,
                 pointId = pointId,
-                // face-sdk 1.0.3：MPIIGaze 眼图（右下角可视化）
+                // face-sdk 1.0.3：MPIIGaze 眼图（右下角可视化）。
+                // 1.0.7 的 eye.dlc 链路不产出该 patch（字段全 0），绘制自动跳过。
                 eyePatch = result.eyePatch,
                 eyePatchValid = result.eyePatchValid,
                 // 头朝向相对正视基准的偏差（俯视小罗盘）
-                headDeviation = result.headDeviation
+                headDeviation = result.headDeviation,
+                // face-sdk 1.0.7：眼球转动中心几何视线（17 点 + 转动中心 + 单眼箭头）
+                eyeLandmarks = result.eyeLandmarks,
+                eyeLandmarksValid = result.eyeLandmarksValid,
+                eyeIrisXY = result.eyeIrisXY,
+                eyeIrisValid = result.eyeIrisValid,
+                eyeCenterCam = result.eyeCenterCam,
+                eyeGazeCam = result.gazeCamDir,
+                // 左下角 6 罗盘：头姿 + 左右眼（相机系统一口径）
+                dialYaw = dialAngles?.first,
+                dialPitch = dialAngles?.second
             )
 
             // 行为监测：人脸框 + 行为检测目标框（face-sdk 1.0.6，粉色绘制）
@@ -237,7 +293,14 @@ class FaceOverlayBridge(
                 gazeDistracted = if (distractActive) 1f else 0f,
                 zoneId = result.zoneId,
                 // 头朝向相对正前方的偏差（Y/P 罗盘）
-                headDeviation = result.headDeviation
+                headDeviation = result.headDeviation,
+                // face-sdk 1.0.7：眼球转动中心几何视线（融合页同样绘制单眼箭头）
+                eyeLandmarks = result.eyeLandmarks,
+                eyeLandmarksValid = result.eyeLandmarksValid,
+                eyeIrisXY = result.eyeIrisXY,
+                eyeIrisValid = result.eyeIrisValid,
+                eyeCenterCam = result.eyeCenterCam,
+                eyeGazeCam = result.gazeCamDir
             )
         }
     }

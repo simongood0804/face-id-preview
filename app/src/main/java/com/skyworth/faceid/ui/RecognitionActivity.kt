@@ -677,9 +677,9 @@ class RecognitionActivity : AppCompatActivity() {
         }
     }
 
-    /** JNI 帧读取（复用 NativeFrameReader 公共能力）。 */
-    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    /** JNI 帧读取（复用 NativeFrameReader 公共能力，写入调用方提供的复用缓冲）。 */
+    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 
     companion object {

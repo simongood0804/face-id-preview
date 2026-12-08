@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "name": "faceid-pipeline",
-  "description": "Phase 2 TDDFA + Behavior ROI: tddfa68 landmark/headpose + behavior_yolo11_roi det-box-cropped behavior detection (320x320, side=round(w+h) crop per det_500m face box, open_eye/closed_eye/smoking/phone) + mouth openness quantification",
+  "description": "Branch of phase2_tddfa_behavior_roi for third-party eye.dlc integration: tddfa68 landmark/headpose + eye_landmark 17-point eye landmarks (96x96 single-channel, van233_eu) + behavior_yolo11_roi (inference kept; debug box drawing disabled in main.cc). ptgaze_mpiigaze removed (gaze replaced).",
   "profile": {
     "enabled": "true",
     "output_path": "/data/logs",
@@ -26,13 +26,13 @@
       ],
       "outputs": [
         {"name": "443", "shape": [6272, 1],  "dtype": "float32"},
-        {"name": "468", "shape": [1568, 1],   "dtype": "float32"},
+        {"name": "468", "shape": [1568, 1],  "dtype": "float32"},
         {"name": "493", "shape": [392, 1],   "dtype": "float32"},
         {"name": "446", "shape": [6272, 4],  "dtype": "float32"},
-        {"name": "471", "shape": [1568, 4],   "dtype": "float32"},
+        {"name": "471", "shape": [1568, 4],  "dtype": "float32"},
         {"name": "496", "shape": [392, 4],   "dtype": "float32"},
         {"name": "449", "shape": [6272, 10], "dtype": "float32"},
-        {"name": "474", "shape": [1568, 10],  "dtype": "float32"},
+        {"name": "474", "shape": [1568, 10], "dtype": "float32"},
         {"name": "499", "shape": [392, 10],  "dtype": "float32"}
       ],
       "config":
@@ -145,46 +145,6 @@
         }
     },
     {
-      "id": "ptgaze_mpiigaze",
-      "name": "MPIIGaze Gaze Estimator (ptgaze_mpiigaze)",
-      "backend": "snpe",
-      "model_path": "/vendor/etc/faceid/ptgaze_mpiigaze_int8.dlc",
-      "load_strategy": "lazy",
-      "inputs": [
-        {
-          "name": "head_pose",
-          "shape": [1, 2],
-          "layout": "NC",
-          "pipeline": [
-            {"name": "face::mpiigaze_warp", "params": {"output": "head_pose", "quant_scale": "0.010729658417", "quant_offset": "-128", "equalize": "true"}}
-          ]
-        },
-        {
-          "name": "image",
-          "shape": [1, 36, 60, 1],
-          "layout": "NHWC",
-          "pipeline": [
-            {"name": "face::mpiigaze_warp", "params": {"output": "image", "quant_scale": "0.003914599773", "quant_offset": "0", "equalize": "true"}}
-          ]
-        }
-      ],
-      "outputs": [
-        {
-          "name": "gaze_angles",
-          "shape": [1, 2],
-          "dtype": "float32",
-          "pipeline": []
-        }
-      ],
-      "config":
-        {
-          "num_threads": "2",
-          "runtime": "dsp",
-          "use_buffer": "true",
-          "performance_profile": "high_performance"
-        }
-    },
-    {
       "id": "behavior_yolo11_roi",
       "name": "Driver Behavior Detector (YOLO11 det-box-cropped ROI 320 open_eye/closed_eye/smoking/phone)",
       "backend": "snpe",
@@ -201,6 +161,30 @@
       "outputs": [
         {"name": "output0_box",   "shape": [1, 4, 2100], "dtype": "float32"},
         {"name": "output0_score", "shape": [1, 4, 2100], "dtype": "float32"}
+      ],
+      "config": {
+        "num_threads": "2",
+        "runtime": "dsp",
+        "use_buffer": "true",
+        "performance_profile": "high_performance"
+      }
+    },
+    {
+      "id": "eye_landmark",
+      "name": "Third-party eye.dlc 17-point eye landmark (van233_eu, 1x96x96x1)",
+      "backend": "snpe",
+      "model_path": "/vendor/etc/faceid/eye.dlc",
+      "load_strategy": "lazy",
+      "inputs": [
+        {
+          "name": "input",
+          "shape": [1, 96, 96, 1],
+          "layout": "NHWC",
+          "dtype": "float32"
+        }
+      ],
+      "outputs": [
+        {"name": "output2", "shape": [1, 6, 6, 51], "dtype": "float32"}
       ],
       "config":
         {
