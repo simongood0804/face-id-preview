@@ -61,6 +61,12 @@
             android:exported="false"
             android:screenOrientation="landscape" />
 
+        <!-- FACEP-020：历史回放（播放模式 + 录制模式） -->
+        <activity
+            android:name=".ui.PlaybackActivity"
+            android:exported="false"
+            android:screenOrientation="landscape" />
+
         <!-- 推流测试校验页（media_record 录制/推流：CPU 与 surface 两条通路） -->
         <activity
             android:name=".ui.StreamTestActivity"

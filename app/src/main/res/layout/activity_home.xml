@@ -113,6 +113,30 @@
             android:textSize="18sp" />
     </LinearLayout>
 
+    <!-- FACEP-020：历史回放（播放录像 / 录制新录像） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btn_playback"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginEnd="12dp"
+            android:minHeight="80dp"
+            android:padding="16dp"
+            android:text="@string/home_btn_playback"
+            android:textSize="18sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+    </LinearLayout>
+
     <!-- 摄像头选择（FACEP：主页选择取流摄像头） -->
     <Button
         android:id="@+id/btn_camera_select"

@@ -55,6 +55,31 @@ class FrameProcessor(
     @Volatile private var mPending: PendingFrame? = null
     @Volatile private var mProcessing = false
 
+    /**
+     * 录像回调（FACEP-020）：在算法推理后调用，携带**投喂算法的同一份 RGB 帧**与结果。
+     *
+     * 挂载点必须在 [processLoop] 取到 [PendingFrame] 之后、推理完成之时：
+     * - 在 [submitFrame] 挂会录到被单槽替换丢弃的帧（相机 20fps、算法消费约 10fps），
+     *   导致 `results.jsonl` 与 `frames.bin` 无法逐帧对齐；
+     * - 在推理前挂则拿不到该帧结果。
+     *
+     * 实现方**必须非阻塞**（内部只入队），不得在此做压缩/写盘。
+     */
+    @Volatile
+    private var mRecordingListener: ((
+        data: ByteArray, w: Int, h: Int,
+        result: IFaceIDAlgorithm.FaceIDResult
+    ) -> Unit)? = null
+
+    /** 设置录像回调；传 null 表示停止录像。 */
+    fun setRecordingListener(listener: ((
+        data: ByteArray, w: Int, h: Int,
+        result: IFaceIDAlgorithm.FaceIDResult
+    ) -> Unit)?) {
+        mRecordingListener = listener
+        logger.info("recording listener ${if (listener != null) "attached" else "detached"}")
+    }
+
     // ---- 帧处理效率统计（仅在算法线程访问；mPerfDropped 另在 submitFrame 同步块内写） ----
     private var mPerfCount = 0
     private var mPerfConvertSumMs = 0L
@@ -126,7 +151,18 @@ class FrameProcessor(
 
                     logger.fine("full ${p.w}x${p.h} prep=${convertMs}ms infer=${inferMs}ms face=${result.faceId}")
 
+                    // 模块回调**必须先于**录像回调：AlgoSession 在 mCallback 内先执行
+                    // feedTimingModules(result)，之后 lastBehaviorClass / lastFatigueOutput
+                    // 才属于本帧。若录像回调放在前面，results.jsonl 第 i 行记录的行为/疲劳
+                    // 实际是第 i-1 帧的判定（整体错位一帧）。
                     try { mCallback(result) } catch (e: Exception) { logger.log(Level.SEVERE, "cb error", e) }
+
+                    // FACEP-020 录像：携带该帧原始 RGB 数据与算法结果（实现方须非阻塞）
+                    try {
+                        mRecordingListener?.invoke(rgb, p.w, p.h, result)
+                    } catch (e: Exception) {
+                        logger.log(Level.WARNING, "recording listener error", e)
+                    }
 
                     // 端到端链路：EVS 回调收到帧 → 算法结果回调返回（不含 UI 线程派发）
                     if (p.recvMs > 0) {

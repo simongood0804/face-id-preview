@@ -310,8 +310,7 @@ class FatigueActivity : AppCompatActivity() {
             r.eyeOpenLocal -> "睁眼"
             else -> "闭眼"
         }
-        mLocalEye.text = "本地 眼睛：$localEyeState" +
-                "  开合度=${"%.2f".format(out.eyeOpenRatio)}"
+        mLocalEye.text = "本地 眼睛：$localEyeState"
         val localMouthState = when {
             !localValid -> "无效"
             r.mouthOpenLocal -> "张嘴"

@@ -111,6 +111,7 @@
     <string name="home_btn_behavior">行为监测</string>
     <string name="home_btn_fusion">融合监测</string>
     <string name="home_btn_stream_test">推流测试校验</string>
+    <string name="home_btn_playback">历史回放</string>
 
     <!-- 推流测试校验（对接 media_record：预览 + 录制/推流接口调用） -->
     <string name="stream_test_title">推流测试校验</string>
@@ -145,7 +146,7 @@
     <string name="fusion_rec_conf_sim">置信度：%1$s | 相似度：%2$s</string>
     <string name="fusion_rec_enrolled">已录入：%1$d</string>
     <string name="fusion_fatigue_level">疲劳等级：%1$s</string>
-    <string name="fusion_fatigue_eye">眼睛：%1$s  开合度 %2$.2f</string>
+    <string name="fusion_fatigue_eye">眼睛：%1$s</string>
     <string name="fusion_fatigue_mouth">嘴巴：%1$s  开合度 %2$.2f</string>
     <string name="fusion_behavior_class">行为：%1$s</string>
     <string name="fusion_switch_local_eye_mouth">眼嘴判定：开=本地68点 / 关=算法输出</string>
@@ -155,6 +156,10 @@
     <string name="fusion_eye_closed">闭眼</string>
     <string name="fusion_mouth_open">张嘴</string>
     <string name="fusion_mouth_closed">闭嘴</string>
+
+    <!-- 回放页左右面板标题 -->
+    <string name="playback_panel_recorded">录制结果</string>
+    <string name="playback_panel_live">当前算法</string>
     <string name="behavior_preview_only">预览中（吸烟/打电话监测待算法更新）</string>
     <string name="behavior_smoking">吸烟中！</string>
     <string name="behavior_calling">打电话中</string>

@@ -168,6 +168,90 @@ class EyeMouthCalibrator @JvmOverloads constructor(
         mouthRef.reset()
     }
 
+    // ============================================================
+    // 状态持久化（FACEP-020：录制起始快照 → 回放恢复，保证开合度可复现）
+    // ============================================================
+
+    /**
+     * 导出当前校准状态（可序列化为 JSON 数组）。
+     *
+     * 布局：`[eyeHigh, eyeLow, eyeCount, eyeVals..., mouthHigh, mouthLow, mouthCount, mouthVals...]`，
+     * 窗口样本按"最旧→最新"顺序导出，[importState] 可无损还原。
+     */
+    fun exportState(): FloatArray {
+        val eyeVals = eyeRef.valuesSnapshot()
+        val mouthVals = mouthRef.valuesSnapshot()
+        val out = FloatArray(3 + eyeVals.size + 3 + mouthVals.size)
+        var o = 0
+        out[o++] = eyeRef.highValue()
+        out[o++] = eyeRef.lowValue()
+        out[o++] = eyeVals.size.toFloat()
+        for (v in eyeVals) out[o++] = v
+        out[o++] = mouthRef.highValue()
+        out[o++] = mouthRef.lowValue()
+        out[o++] = mouthVals.size.toFloat()
+        for (v in mouthVals) out[o++] = v
+        return out
+    }
+
+    /**
+     * 恢复校准状态（回放重跑前调用，使开合度与录制时同基准）。
+     *
+     * 传入 null 或格式损坏时忽略（保持当前基准）。
+     */
+    fun importState(state: FloatArray?) {
+        if (state == null || state.size < 6) return
+        try {
+            var o = 0
+            val eyeHigh = state[o++]
+            val eyeLow = state[o++]
+            val eyeCount = state[o++].toInt().coerceIn(0, state.size)
+            if (o + eyeCount > state.size) return
+            val eyeVals = FloatArray(eyeCount) { state[o++] }
+
+            val mouthHigh = state[o++]
+            val mouthLow = state[o++]
+            val mouthCount = state[o++].toInt().coerceIn(0, state.size)
+            if (o + mouthCount > state.size) return
+            val mouthVals = FloatArray(mouthCount) { state[o++] }
+
+            eyeRef.restore(eyeHigh, eyeLow, eyeVals)
+            mouthRef.restore(mouthHigh, mouthLow, mouthVals)
+        } catch (_: Exception) {
+            // 状态损坏：保持当前基准
+        }
+    }
+
+    /**
+     * 当前基准 `[eyeHigh, eyeLow, mouthHigh, mouthLow]`（O(1)，无排序开销）。
+     *
+     * 录制时每帧落盘：回放 seek 到中间帧时，校准器演化状态无法回退，
+     * 直接用该帧录制时的基准归一化，保证开合度与录制逐位一致。
+     */
+    fun baseline(): FloatArray = floatArrayOf(
+        eyeRef.highValue(), eyeRef.lowValue(),
+        mouthRef.highValue(), mouthRef.lowValue()
+    )
+
+    /**
+     * 诊断：当前眼睛基准 `[high, low, 窗口样本数]`。
+     *
+     * 供录制/回放对齐排查：同一帧的 aperture 相同而 high/low 不同，
+     * 说明是归一化基准（校准器状态）没恢复；aperture 本身就不同，
+     * 说明是 SDK 关键点输出的帧间状态差异。
+     */
+    fun eyeDiag(): FloatArray {
+        val vals = eyeRef.valuesSnapshot()
+        return floatArrayOf(
+            eyeRef.highValue(),
+            eyeRef.lowValue(),
+            vals.size.toFloat(),
+            // 窗口最早/最新的样本：用于判断"基准分叉"是输入序列不同还是帧号错位
+            if (vals.isNotEmpty()) vals.first() else 0f,
+            if (vals.isNotEmpty()) vals.last() else 0f
+        )
+    }
+
     /** 当前换算阈值。 */
     fun thresholds(): CalibratedThresholds {
         // 基准建立后，归一化已融合个人实测范围（见 normalizeEye/normalizeMouth），
@@ -259,6 +343,21 @@ class EyeMouthCalibrator @JvmOverloads constructor(
             low = initLow
         }
 
+        fun highValue(): Float = high
+
+        fun lowValue(): Float = low
+
+        /** 窗口样本快照（最旧→最新）。 */
+        fun valuesSnapshot(): FloatArray = values.toArray()
+
+        /** 还原基准与窗口样本（供回放恢复录制时状态）。 */
+        fun restore(highValue: Float, lowValue: Float, samples: FloatArray) {
+            values.clear()
+            for (v in samples) values.add(v)
+            high = highValue
+            low = lowValue
+        }
+
         /** 计算排序数组的分位数（0~1）。 */
         private fun quantile(sorted: FloatArray, q: Float): Float {
             if (sorted.isEmpty()) return 0f
@@ -297,6 +396,16 @@ class EyeMouthCalibrator @JvmOverloads constructor(
         fun clear() {
             count = 0
             head = 0
+        }
+
+        /** 按最旧→最新顺序导出样本。 */
+        fun toArray(): FloatArray {
+            val out = FloatArray(count)
+            val start = (head - count + capacity) % capacity
+            for (i in 0 until count) {
+                out[i] = data[(start + i) % capacity]
+            }
+            return out
         }
     }
 }
