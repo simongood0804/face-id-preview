@@ -57,6 +57,11 @@ class HomeActivity : AppCompatActivity() {
             Log.i(TAG, "entry: stream_test")
             startActivity(Intent(this, StreamTestActivity::class.java))
         }
+        // FACEP-020：历史回放（播放 / 录制）
+        findViewById<Button>(R.id.btn_playback).setOnClickListener {
+            Log.i(TAG, "entry: playback")
+            startActivity(Intent(this, PlaybackActivity::class.java))
+        }
 
         // 摄像头选择
         mCameraBtn = findViewById(R.id.btn_camera_select)

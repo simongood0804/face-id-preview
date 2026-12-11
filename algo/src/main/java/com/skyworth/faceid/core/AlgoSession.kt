@@ -10,6 +10,8 @@ import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
 import com.skyworth.faceid.behavior.BehaviorStateMachine
 import com.skyworth.faceid.fatigue.FatigueRule
 import com.skyworth.faceid.fatigue.FatigueStateMachine
+import com.skyworth.faceid.recording.RecordingController
+import com.skyworth.faceid.recording.RecordingRepository
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -92,9 +94,33 @@ class AlgoSession private constructor() {
     var lastBehaviorClass: Int = BehaviorStateMachine.CLASS_NORMAL
         private set
 
+    /**
+     * 最近一帧的行为**原始**类别（检测聚合后、未经时序确认；-1=无效/无人脸）。
+     *
+     * 与 [lastBehaviorClass] 同源（都来自 [aggregateBehaviorClass]），供录像逐帧记录
+     * `behRaw` 用——避免用 `result.behaviorClass`（1.0.6 检测模式下恒 0）造成诊断失真。
+     */
+    @Volatile
+    var lastRawBehaviorClass: Int = BehaviorStateMachine.CLASS_NORMAL
+        private set
+
     /** 最近一次疲劳判定输出（含诊断信息）；未跑过为 null。 */
     @Volatile
     var lastFatigueOutput: FatigueStateMachine.FatigueOutput? = null
+
+    /**
+     * 外部帧时钟（ms）：**回放重跑**时由回放页设置为该帧的录像时间戳（`index.bin` 的 `t`）。
+     *
+     * 为什么需要：行为/疲劳的时序确认按"真实经过时间"累计（抽烟需连续 2000ms）。
+     * 录制时算法实时跑（约 8~10fps），回放重跑受解码/UI 往返影响单帧周期更长，
+     * 同样的 2000ms 只对应更少的帧 → 回放会在更小的帧号上提前确认，
+     * 表现为"录制结果还没报抽烟，回放右栏已经报了"。
+     *
+     * 用录像帧时间戳替代墙钟后，回放的确认时刻与录制逐帧一致。
+     * `-1` 表示使用真实单调时钟（实时预览 / 录制模式）。
+     */
+    @Volatile
+    var frameClockMs: Long = -1L
 
     /**
      * 最近一帧的完整算法结果（供诊断页面读取透传字段：眼嘴两套判定、SDK 置信度等）。
@@ -238,6 +264,12 @@ class AlgoSession private constructor() {
         // 会出现"算法已报 SMOKING/PHONE 但界面显示正常"的冲突。
         // 因此优先按检测结果聚合，检测结果为空时回退到 behaviorClass（兼容 ROI 模式）。
         val rawClass = aggregateBehaviorClass(result)
+        // 本帧原始类别（含 -1=无效）：录像逐帧记录 behRaw，与 beh 同源
+        lastRawBehaviorClass = rawClass.toInt()
+
+        // 时序判定时钟：回放重跑用录像帧时间戳（frameClockMs ≥ 0），
+        // 实时/录制用真实单调时钟。两条链路必须同基准，否则确认时刻会错位。
+        val clockMs = if (frameClockMs >= 0L) frameClockMs else System.nanoTime() / 1_000_000
 
         // ★ 诊断探针（每 PROBE_INTERVAL 帧打一次，避免刷屏）：
         //   每帧**无条件**记录算法原始类别与概率，用于判断"界面抖动"的来源。
@@ -272,7 +304,7 @@ class AlgoSession private constructor() {
             synchronized(mBehaviorSmLock) { mBehaviorSm.reset() }
             lastBehaviorClass = BehaviorStateMachine.CLASS_NORMAL
         } else {
-            val confirmed = synchronized(mBehaviorSmLock) { mBehaviorSm.update(rawClass.toInt()) }
+            val confirmed = synchronized(mBehaviorSmLock) { mBehaviorSm.update(rawClass.toInt(), clockMs) }
             if (confirmed != lastBehaviorClass) {
                 lastBehaviorClass = confirmed
                 val cb = onBehaviorChanged
@@ -303,7 +335,7 @@ class AlgoSession private constructor() {
                 eyeOpenFlag,
                 mouthOpenFlag,
                 hasFace,
-                System.nanoTime() / 1_000_000
+                clockMs
             )
         }
         lastFatigueOutput = fatigueOut
@@ -403,6 +435,106 @@ class AlgoSession private constructor() {
     /** 帧处理器（相机帧提交入口）。 */
     fun frameProcessor(): FrameProcessor = mFrameProcessor
 
+    // ============================================================
+    // FACEP-020：录像（进程级单例，录制入口在回放页）
+    // ============================================================
+
+    /** 录像控制器（懒创建，进程内唯一）。 */
+    private val mRecordingController: RecordingController by lazy {
+        RecordingController(RecordingRepository(recordingRootDir()))
+    }
+
+    /** 录像根目录（应用私有 `files/recordings`）。 */
+    private var mRecordingRoot: java.io.File? = null
+
+    /** 录像根目录：由 `:app` 通过 [setRecordingRoot] 注入；未注入时退化为临时目录。 */
+    private fun recordingRootDir(): java.io.File {
+        mRecordingRoot?.let { return it }
+        // AlgoSession 不持有 Context，正常路径由 :app 注入；兜底用系统临时目录避免崩溃
+        val fallback = java.io.File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp", "recordings")
+        Log.w(TAG, "recording root not injected, fallback to ${fallback.absolutePath}")
+        mRecordingRoot = fallback
+        return fallback
+    }
+
+    /** 设置录像根目录（`:app` 在 acquire 前注入，如 `File(filesDir, "recordings")`）。 */
+    fun setRecordingRoot(dir: java.io.File) {
+        mRecordingRoot = dir
+    }
+
+    /** 录像控制器。 */
+    fun recordingController(): RecordingController = mRecordingController
+
+    /**
+     * 诊断：设置帧级诊断模式标记（"REC" / "PLAY" / ""），并重置帧序号。
+     *
+     * 录制与回放都会走 `FaceIDAlgorithmImpl.processFrame`，用标记区分两边日志，
+     * 便于对比同一帧的 aperture 与校准基准。
+     */
+    fun setDiagTag(tag: String) {
+        FaceIDAlgorithmImpl.diagTag = tag
+        FaceIDAlgorithmImpl.diagFrame = 0
+    }
+
+    /**
+     * 设置外部眼嘴基准 `[eyeHigh, eyeLow, mouthHigh, mouthLow]`。
+     *
+     * 回放 seek 到中间帧时传入该帧录制基准；顺序播放/其他模式传 null，恢复校准器自身演化。
+     */
+    fun setExternalBaseline(baseline: FloatArray?) {
+        mAlgorithm.setExternalBaseline(baseline)
+    }
+
+    /**
+     * 开始录制（FACEP-020）。
+     *
+     * 内部把 [RecordingController.onAlgorithmFrame] 挂到 [FrameProcessor] 的录像回调上，
+     * 保证录制帧 == 算法处理帧。
+     *
+     * @return 成功返回 true
+     */
+    fun startRecording(): Boolean {
+        // 必须先开启快照再启动录制：否则算法线程正在处理的那一帧不会写入
+        // mPreFrameCalibState（上一轮 stopRecording 已把它清成 null），
+        // 导致录制首帧拿不到"处理前"的校准状态，整段录像都没有基准可恢复。
+        mAlgorithm.setRecordCalibrationSnapshotEnabled(true)
+        if (!mRecordingController.startRecording()) {
+            mAlgorithm.setRecordCalibrationSnapshotEnabled(false)
+            return false
+        }
+        // 诊断：标记录制模式，便于与回放日志逐帧对比 aperture / 校准基准
+        setDiagTag("REC")
+        mFrameProcessor.setRecordingListener { data, w, h, result ->
+            mRecordingController.onAlgorithmFrame(
+                data = data,
+                result = result,
+                // 回调已在 FrameProcessor 中移到 feedTimingModules 之后，
+                // 因此这里读到的是**本帧**的时序判定（不再滞后一帧）
+                confirmedBehavior = lastBehaviorClass,
+                rawBehavior = lastRawBehaviorClass,
+                fatigueLevel = lastFatigueOutput?.level?.ordinal ?: 0,
+                calibState = mAlgorithm.preFrameCalibrationState(),
+                // 本帧处理完成后的基准：回放 seek 到中间帧时用它归一化
+                baseline = mAlgorithm.postFrameBaseline()
+            )
+        }
+        Log.i(TAG, "startRecording: listener attached")
+        return true
+    }
+
+    /** 停止录制（FACEP-020）。 */
+    fun stopRecording(): RecordingController.RecordingSummary? {
+        mFrameProcessor.setRecordingListener(null)
+        mAlgorithm.setRecordCalibrationSnapshotEnabled(false)
+        setDiagTag("")
+        val summary = mRecordingController.stopRecording()
+        Log.i(TAG, "stopRecording: ${summary?.frameCount ?: 0} frames")
+        return summary
+    }
+
+    /** 是否正在录制。 */
+    fun isRecording(): Boolean = mRecordingController.isRecording()
+
     /** 当前引用计数（调试/诊断用）。 */
     fun refCount(): Int = mRefCount.get()
 
@@ -470,6 +602,10 @@ class AlgoSession private constructor() {
         if (flag != null) {
             mAlgorithm.setFlagAndReset(flag)
         }
+        // 复位帧时钟：回放页设置的录像时间戳不能泄漏到其他模块。
+        // 否则实时页每帧都读到同一个常量 t（时间不流逝），行为永不确认、疲劳计时冻结。
+        // 回放页 acquire 后会由 submitAlgoFrame 逐帧重新设置。
+        frameClockMs = -1L
         Log.i(TAG, "acquire: refCount=${mRefCount.get()} flag=$flag")
         return this
     }
@@ -542,6 +678,9 @@ class AlgoSession private constructor() {
      */
     private fun doRelease() {
         mResultCallback = null
+        // 复位帧时钟：回放页用完必须回到"真实单调时钟"，否则后续实时/录制模式的
+        // 行为/疲劳时序判定会沿用录像时间戳，导致确认时刻异常。
+        frameClockMs = -1L
         Log.i(TAG, "doRelease: reset callback, algo kept alive for reuse")
     }
 }

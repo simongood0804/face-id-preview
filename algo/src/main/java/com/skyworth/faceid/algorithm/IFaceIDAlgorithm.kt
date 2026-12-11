@@ -74,8 +74,10 @@ interface IFaceIDAlgorithm {
         val eyeOpen: Boolean = false,
         /** 嘴巴是否张开（true=张嘴，false=闭嘴）。基于 68 点 MAR + 时序防抖判定。 */
         val mouthOpen: Boolean = false,
-        /** 眼睛连续开合度（0~1，1=全睁；FACEP-015 疲劳判定用，未检测人脸/地标缺失时=1）。 */
-        val eyeOpenRatio: Float = 1f,
+        // 注：原 `eyeOpenRatio`（眼睛连续开合度）已移除，不再对外输出。
+        // 睁/闭眼只看上面的 `eyeOpen` 布尔（SDK YOLO11 检测或本地滞回），避免与几何开合度
+        // 同屏显示出现「开合度 0.06 睁眼 / 1.00 闭眼」这类矛盾。该量仍在算法内部用于本地
+        // 滞回判定（EYE_CLOSE_RATIO/EYE_OPEN_RATIO）与诊断日志。
         /** 嘴部连续开合度（0~1，1=全张；FACEP-015 打哈欠判定用，未检测人脸/地标缺失时=0）。 */
         val mouthOpenRatio: Float = 0f,
         /** 活体得分（AAR FaceResult.liveness 透传；<0=不可用，>0.5=活体，否则疑似 spoof）。 */
@@ -572,6 +574,22 @@ interface IFaceIDAlgorithm {
      * 默认空实现，供不支持该开关的实现忽略。
      */
     fun setLocalEyeMouthEnabled(useLocal: Boolean) {
+        // 默认忽略
+    }
+
+    /**
+     * 导出眼嘴动态校准状态（FACEP-020：录制起始快照写入 meta，回放恢复基准）。
+     *
+     * 默认返回 null，表示实现不支持状态复现。
+     */
+    fun exportEyeMouthCalibration(): FloatArray? = null
+
+    /**
+     * 恢复眼嘴动态校准状态（回放重跑前调用，使开合度与录制时同基准）。
+     *
+     * 默认空实现。
+     */
+    fun restoreEyeMouthCalibration(state: FloatArray?) {
         // 默认忽略
     }
 

@@ -1,0 +1,405 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  回放页（FACEP-020）：播放模式 + 录制模式
+  布局参照 activity_fusion_monitor：上部 GLSurfaceView + 叠加层，下部面板。
+-->
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <!-- 顶部模式切换（分段控件：外框 + 选中高亮，明确当前处于哪个模式） -->
+    <LinearLayout
+        android:id="@+id/layout_tabs"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_tab_group"
+        android:orientation="horizontal"
+        android:padding="4dp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <Button
+            android:id="@+id/btn_tab_playback"
+            android:layout_width="160dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/bg_tab_item"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:stateListAnimator="@null"
+            android:text="播放"
+            android:textAllCaps="false"
+            android:textColor="@color/tab_text_color"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btn_tab_record"
+            android:layout_width="160dp"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_tab_item"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:stateListAnimator="@null"
+            android:text="录制"
+            android:textAllCaps="false"
+            android:textColor="@color/tab_text_color"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- 切换区与内容区的分界线 -->
+    <View
+        android:id="@+id/tab_divider"
+        android:layout_width="0dp"
+        android:layout_height="1dp"
+        android:layout_marginTop="8dp"
+        android:background="#22FFFFFF"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/layout_tabs" />
+
+    <!-- 中部：左右结果面板 + 视频画面 -->
+    <LinearLayout
+        android:id="@+id/layout_middle"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:orientation="horizontal"
+        app:layout_constraintBottom_toTopOf="@id/layout_bottom"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/tab_divider">
+
+        <!-- 录制模式：当前算法结果（与融合监测页共用同一布局，条目完全一致） -->
+        <ScrollView
+            android:id="@+id/record_result_panel"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.3"
+            android:background="#1A1A1A"
+            android:fillViewport="true"
+            android:padding="12dp"
+            android:scrollbars="vertical"
+            android:visibility="gone">
+
+            <include layout="@layout/view_fusion_result_panel" />
+        </ScrollView>
+
+        <!-- 视频画面容器（FrameLayout：尊重 width/height 与 gravity，便于等比适配） -->
+        <FrameLayout
+            android:id="@+id/layout_surface"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.7"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="8dp">
+
+            <!-- 播放模式渲染面：回放录像（PlaybackRgbRenderer） -->
+            <android.opengl.GLSurfaceView
+                android:id="@+id/playback_surface"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center" />
+
+            <!-- 录制模式渲染面：相机预览（FrameSession） -->
+            <android.opengl.GLSurfaceView
+                android:id="@+id/record_surface"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center"
+                android:visibility="gone" />
+
+            <com.skyworth.faceid.render.FaceOverlayView
+                android:id="@+id/face_overlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <!-- 回放模式：此前录制的结果（左） -->
+        <ScrollView
+            android:id="@+id/playback_recorded_panel"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.22"
+            android:background="#1A1A1A"
+            android:fillViewport="true"
+            android:padding="8dp"
+            android:scrollbars="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tv_rec_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/playback_panel_recorded"
+                    android:textColor="#00D0FF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tv_rec_face"
+                    style="@style/PlaybackResultRow"
+                    android:text="识别：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_sim"
+                    style="@style/PlaybackResultRow"
+                    android:text="相似度：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_conf"
+                    style="@style/PlaybackResultRow"
+                    android:text="置信度：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_eye"
+                    style="@style/PlaybackResultRow"
+                    android:text="眼睛：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_mouth"
+                    style="@style/PlaybackResultRow"
+                    android:text="嘴巴：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_fatigue"
+                    style="@style/PlaybackResultRow"
+                    android:text="疲劳：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_behavior"
+                    style="@style/PlaybackResultRow"
+                    android:text="行为：--" />
+
+                <TextView
+                    android:id="@+id/tv_rec_distract"
+                    style="@style/PlaybackResultRow"
+                    android:text="分心：--" />
+            </LinearLayout>
+        </ScrollView>
+
+        <!-- 回放模式：当前算法返回（右，同一帧实时重跑） -->
+        <ScrollView
+            android:id="@+id/playback_live_panel"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="0.22"
+            android:background="#141414"
+            android:fillViewport="true"
+            android:padding="8dp"
+            android:scrollbars="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tv_live_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/playback_panel_live"
+                    android:textColor="#00FF00"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tv_live_face"
+                    style="@style/PlaybackResultRow"
+                    android:text="识别：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_sim"
+                    style="@style/PlaybackResultRow"
+                    android:text="相似度：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_conf"
+                    style="@style/PlaybackResultRow"
+                    android:text="置信度：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_eye"
+                    style="@style/PlaybackResultRow"
+                    android:text="眼睛：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_mouth"
+                    style="@style/PlaybackResultRow"
+                    android:text="嘴巴：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_fatigue"
+                    style="@style/PlaybackResultRow"
+                    android:text="疲劳：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_behavior"
+                    style="@style/PlaybackResultRow"
+                    android:text="行为：--" />
+
+                <TextView
+                    android:id="@+id/tv_live_distract"
+                    style="@style/PlaybackResultRow"
+                    android:text="分心：--" />
+            </LinearLayout>
+        </ScrollView>
+    </LinearLayout>
+
+    <!-- 底部：状态 + 面板 -->
+    <LinearLayout
+        android:id="@+id/layout_bottom"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="8dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <TextView
+            android:id="@+id/playback_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text=""
+            android:textColor="#FFFFFF"
+            android:textSize="13sp" />
+
+        <!-- 播放模式面板 -->
+        <LinearLayout
+            android:id="@+id/layout_playback_panel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="录像："
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <Spinner
+                    android:id="@+id/spinner_session"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1" />
+
+                <Button
+                    android:id="@+id/btn_delete_session"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="64dp"
+                    android:text="删除"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_step_back"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="56dp"
+                    android:text="◀|"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_play_pause"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="72dp"
+                    android:text="播放"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_step_forward"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="56dp"
+                    android:text="|▶"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_speed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:minWidth="56dp"
+                    android:text="1.0x"
+                    android:textSize="12sp" />
+
+                <SeekBar
+                    android:id="@+id/seek_bar"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/text_position"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="00:00 / 00:00"
+                android:textColor="#CCCCCC"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- 录制模式面板 -->
+        <LinearLayout
+            android:id="@+id/layout_record_panel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <Button
+                android:id="@+id/btn_record"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:minWidth="140dp"
+                android:text="● 开始录制"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/text_record_info"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:text=""
+                android:textColor="#FFFFFF"
+                android:textSize="13sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

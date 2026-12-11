@@ -167,6 +167,54 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
         }
     }
 
+    // ============================================================
+    // FACEP-020：眼嘴校准状态快照（录制写入 meta，回放恢复基准）
+    // ============================================================
+
+    /**
+     * 录制开关：开启后每帧保存"本帧处理前"的眼嘴校准状态，
+     * 由录制回调在**同一算法线程**读取并随帧记录落盘。
+     */
+    fun setRecordCalibrationSnapshotEnabled(enabled: Boolean) {
+        mCaptureCalibForRecording = enabled
+        if (!enabled) mPreFrameCalibState = null
+    }
+
+    /** 最近一帧处理前的校准状态（录制回调读取；无则 null）。 */
+    fun preFrameCalibrationState(): FloatArray? = mPreFrameCalibState
+
+    /** 最近一帧处理完成后的基准（录制逐帧落盘用；无则 null）。 */
+    fun postFrameBaseline(): FloatArray? = mPostFrameBaseline
+
+    /**
+     * 设置外部基准（`[eyeHigh, eyeLow, mouthHigh, mouthLow]`）。
+     *
+     * 回放 seek 到中间帧时传入该帧录制基准；顺序播放时传 null，恢复校准器自身演化。
+     */
+    fun setExternalBaseline(baseline: FloatArray?) {
+        mExternalBaseline = baseline
+    }
+
+    /** 用指定高/低基准把原始量纲归一化到 0~1（区间塌缩时保护返回 1f）。 */
+    private fun normalizeWith(value: Float, high: Float, low: Float): Float {
+        val range = high - low
+        if (range <= 0f) return 1f
+        return ((value - low) / range).coerceIn(0f, 1f)
+    }
+
+    /** 导出当前眼嘴校准状态（诊断/兜底用）。 */
+    override fun exportEyeMouthCalibration(): FloatArray? = mEyeMouthCalibrator.exportState()
+
+    /**
+     * 恢复眼嘴校准状态（回放重跑前调用）。
+     *
+     * 必须在 [setFlagAndReset]（acquire 时执行，会 reset 校准器）之后调用。
+     */
+    override fun restoreEyeMouthCalibration(state: FloatArray?) {
+        mEyeMouthCalibrator.importState(state)
+        Log.i(TAG, "restoreEyeMouthCalibration: ${state?.size ?: 0} floats")
+    }
+
     /** 模型文件存储目录。 */
     private var mModelDir: String = ""
 
@@ -297,6 +345,29 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
 
     /** 眼睛/嘴巴阈值动态校准器（维护睁/闭眼、张/闭嘴基准，动态换算阈值）。 */
     private val mEyeMouthCalibrator = EyeMouthCalibrator()
+
+    // ---- FACEP-020：录制/回放眼嘴校准状态复现 ----
+
+    /** 录制中：每帧保存"本帧处理前"的校准状态（供回放恢复基准）。 */
+    @Volatile
+    private var mCaptureCalibForRecording = false
+
+    /** 最近一帧处理前的校准状态快照（算法线程写入，录制回调同线程读取）。 */
+    @Volatile
+    private var mPreFrameCalibState: FloatArray? = null
+
+    /** 最近一帧**处理完成后**的基准 `[eyeHigh, eyeLow, mouthHigh, mouthLow]`（录制逐帧落盘）。 */
+    @Volatile
+    private var mPostFrameBaseline: FloatArray? = null
+
+    /**
+     * 外部指定基准：非空时归一化优先用它，而不是校准器自己演化的 high/low。
+     *
+     * 回放 **seek 到中间帧** 时使用（校准器演化状态回不去，改用该帧录制基准）；
+     * 顺序播放时保持 null，仍由校准器逐帧演化。
+     */
+    @Volatile
+    private var mExternalBaseline: FloatArray? = null
 
     // ============================================================
     // 视线基准（base）标定 —— 眼球转动中心几何视线（face-sdk 1.0.7）
@@ -557,6 +628,12 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
             return IFaceIDAlgorithm.FaceIDResult()
         }
 
+        // FACEP-020：录制时保存"本帧处理前"的眼嘴校准状态。
+        // 回放恢复该基准后，同一帧的 eyeOpenRatio/mouthOpenRatio 可与录制时一致。
+        if (mCaptureCalibForRecording) {
+            mPreFrameCalibState = mEyeMouthCalibrator.exportState()
+        }
+
         return try {
             // FrameProcessor 已裁剪并转为 RGB888
             val image = FaceImage(frameData, width, height, 0, FaceImage.FACE_FMT_RGB)
@@ -658,8 +735,41 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     if (validEst.mar > 0f) mEyeMouthCalibrator.updateMouth(validEst.mar)
                 }
                 val calibrated = mEyeMouthCalibrator.thresholds()
-                val eyeOpenRatio = validEst?.let { mEyeMouthCalibrator.normalizeEye(it.aperture) } ?: 1f
-                val mouthOpenRatio = validEst?.let { mEyeMouthCalibrator.normalizeMouth(it.mar) } ?: 0f
+                // 回放 seek 后：用该帧录制时的基准归一化（校准器演化状态无法回退）；
+                // 顺序播放时 mExternalBaseline 为 null，仍由校准器逐帧演化。
+                val extBase = mExternalBaseline
+                val eyeOpenRatio = when {
+                    validEst == null -> 1f
+                    extBase != null -> normalizeWith(validEst.aperture, extBase[0], extBase[1])
+                    else -> mEyeMouthCalibrator.normalizeEye(validEst.aperture)
+                }
+                val mouthOpenRatio = when {
+                    validEst == null -> 0f
+                    extBase != null -> normalizeWith(validEst.mar, extBase[2], extBase[3])
+                    else -> mEyeMouthCalibrator.normalizeMouth(validEst.mar)
+                }
+                // 录制：保存本帧**处理完成后**的基准（回放 seek 时直接取用）
+                if (mCaptureCalibForRecording) {
+                    mPostFrameBaseline = mEyeMouthCalibrator.baseline()
+                }
+
+                // 诊断：录制/回放同一帧的输入几何与归一化基准对比（每 20 帧一次）
+                if (diagTag.isNotEmpty()) {
+                    val seq = ++diagFrame
+                    // 前 5 帧逐帧打（看 SDK 追踪收敛差异），之后每 20 帧
+                    if (seq <= 5 || seq % 20 == 0) {
+                        val b = mEyeMouthCalibrator.eyeDiag()
+                        Log.i(
+                            "EyeMouthDiag",
+                            "$diagTag #$seq valid=${validEst != null} " +
+                                    "aperture=${eyeEst?.aperture} faceW=${eyeEst?.faceWidth} " +
+                                    "mar=${eyeEst?.mar} " +
+                                    "eyeHigh=${b[0]} eyeLow=${b[1]} samples=${b[2].toInt()} " +
+                                    "first=${b[3]} last=${b[4]} " +
+                                    "eyeRatio=$eyeOpenRatio mouthRatio=$mouthOpenRatio"
+                        )
+                    }
+                }
 
                 // ===== 方案 A（本地方案）：68 点 EAR/MAR + 动态校准 + 滞回 =====
                 val eyeOpenLocal = when {
@@ -742,8 +852,7 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
                     zoneConfidence = faceResult.dmsZoneConfidence()?.getOrNull(0) ?: 0f,
                     eyeOpen = eyeOpen,
                     mouthOpen = mouthOpen,
-                    // FACEP-015：透传连续开合度供疲劳判定（打哈欠/闭眼分级）
-                    eyeOpenRatio = eyeOpenRatio,
+                    // 眼睛开合度不再对外输出（内部仅用于本地滞回判定与诊断日志）
                     mouthOpenRatio = mouthOpenRatio,
                     liveness = liveness,
                     flags = faceFlags,
@@ -1527,6 +1636,19 @@ class FaceIDAlgorithmImpl : IFaceIDAlgorithm {
     companion object {
         private const val DEFAULT_MODEL_DIR = "/data/faceid/models"
         private const val MODEL_ASSET_PATH = "models"
+
+        /**
+         * 诊断：模式标记（"REC" 录制 / "PLAY" 回放 / "" 关闭）。
+         *
+         * 用于对比"录制时"与"回放时"同一帧的 aperture 与校准基准，
+         * 定位开合度无法复现到底是输入几何不同还是归一化基准不同。
+         */
+        @Volatile
+        var diagTag: String = ""
+
+        /** 诊断：当前模式内的帧序号（切换模式时重置）。 */
+        @Volatile
+        var diagFrame: Int = 0
 
         // ── SDK 2.1 输出层级 ──────────────────────────────────────────────
         // 本 App 需要 DEBUG 层：17 点眼部地标、每眼车辆系视线 gaze.world、

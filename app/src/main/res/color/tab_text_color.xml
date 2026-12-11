@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 切换项文字颜色：选中态用深色压在亮色底上，未选中为灰色 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true" android:color="#001018" />
+    <item android:color="#AAAAAA" />
+</selector>
