@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  播放/录制切换项背景：
+  - selected   → 高亮实色（当前模式，一眼可辨）
+  - pressed    → 半透明白（点击反馈）
+  - 默认       → 透明（未选中模式）
+-->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <item android:state_selected="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#00D0FF" />
+            <corners android:radius="9dp" />
+        </shape>
+    </item>
+
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="#33FFFFFF" />
+            <corners android:radius="9dp" />
+        </shape>
+    </item>
+
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@android:color/transparent" />
+            <corners android:radius="9dp" />
+        </shape>
+    </item>
+</selector>

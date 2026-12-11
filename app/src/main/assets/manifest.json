@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "name": "faceid-pipeline",
-  "description": "Phase 2 (uint8 Pipeline) + HeadPose (hopenet_mbv2) + MPIIGaze (ptgaze_mpiigaze) integration",
+  "description": "Branch of phase2_tddfa_behavior_roi for third-party eye.dlc integration: tddfa68 landmark/headpose + eye_landmark 17-point eye landmarks (96x96 single-channel, van233_eu) + behavior_yolo11_roi (inference kept; debug box drawing disabled in main.cc). ptgaze_mpiigaze removed (gaze replaced).",
   "profile": {
     "enabled": "true",
     "output_path": "/data/logs",
@@ -26,13 +26,13 @@
       ],
       "outputs": [
         {"name": "443", "shape": [6272, 1],  "dtype": "float32"},
-        {"name": "468", "shape": [1568, 1],   "dtype": "float32"},
+        {"name": "468", "shape": [1568, 1],  "dtype": "float32"},
         {"name": "493", "shape": [392, 1],   "dtype": "float32"},
         {"name": "446", "shape": [6272, 4],  "dtype": "float32"},
-        {"name": "471", "shape": [1568, 4],   "dtype": "float32"},
+        {"name": "471", "shape": [1568, 4],  "dtype": "float32"},
         {"name": "496", "shape": [392, 4],   "dtype": "float32"},
         {"name": "449", "shape": [6272, 10], "dtype": "float32"},
-        {"name": "474", "shape": [1568, 10],  "dtype": "float32"},
+        {"name": "474", "shape": [1568, 10], "dtype": "float32"},
         {"name": "499", "shape": [392, 10],  "dtype": "float32"}
       ],
       "config":
@@ -78,27 +78,29 @@
         }
     },
     {
-      "id": "pipnet68",
-      "name": "PIPNet 68-point Landmark (ResNet18, 300W+CelebA)",
+      "id": "tddfa68",
+      "name": "TDDFA 68-point Landmark + Head Pose (3DDFA_V2 mb05)",
       "backend": "snpe",
-      "model_path": "/vendor/etc/faceid/pipnet68_int8.dlc",
+      "model_path": "/vendor/etc/faceid/tddfa68_int8.dlc",
       "load_strategy": "lazy",
       "inputs": [
         {
-          "name": "data",
-          "shape": [1, 256, 256, 3],
+          "name": "input",
+          "shape": [1, 120, 120, 3],
           "layout": "NHWC",
+          "dtype": "float32",
           "pipeline": [
-            {"name": "face::affine_warp_u8", "params": {"output_size": "256", "transform": "from_bbox_pipnet"}}
+            {"name": "face::tddfa_warp", "params": {"output_size": "120"}}
           ]
         }
       ],
       "outputs": [
-        {"name": "cls_map", "shape": [8, 8, 68],   "dtype": "float32"},
-        {"name": "offset_x", "shape": [8, 8, 68],  "dtype": "float32"},
-        {"name": "offset_y", "shape": [8, 8, 68],  "dtype": "float32"},
-        {"name": "nb_x", "shape": [8, 8, 680],     "dtype": "float32"},
-        {"name": "nb_y", "shape": [8, 8, 680],     "dtype": "float32"}
+        {
+          "name": "output",
+          "shape": [1, 62],
+          "dtype": "float32",
+          "pipeline": []
+        }
       ],
       "config":
         {
@@ -143,99 +145,46 @@
         }
     },
     {
-      "id": "hopenet_mbv2",
-      "name": "Head Pose Estimation (MobileNetV2 + 6DRepNet)",
+      "id": "behavior_yolo11_roi",
+      "name": "Driver Behavior Detector (YOLO11 det-box-cropped ROI 320 open_eye/closed_eye/smoking/phone)",
       "backend": "snpe",
-      "model_path": "/vendor/etc/faceid/hopenet_mbv2_int8.dlc",
+      "model_path": "/vendor/etc/faceid/behavior_yolo11_mix4_320_int8.dlc",
       "load_strategy": "lazy",
       "inputs": [
         {
-          "name": "data",
-          "shape": [1, 224, 224, 3],
-          "dtype": "float32",
+          "name": "images",
+          "shape": [1, 320, 320, 3],
           "layout": "NHWC",
-          "pipeline": [
-            {"name": "face::affine_warp", "params": {"output_size": "224", "transform": "from_bbox", "normalize": "false", "nchw": "false"}}
-          ]
+          "dtype": "float32"
         }
       ],
       "outputs": [
-        {
-          "name": "pose_6d",
-          "shape": [1, 6],
-          "dtype": "float32",
-          "pipeline": []
-        }
+        {"name": "output0_box",   "shape": [1, 4, 2100], "dtype": "float32"},
+        {"name": "output0_score", "shape": [1, 4, 2100], "dtype": "float32"}
       ],
-      "config":
-        {
-          "num_threads": "2",
-          "runtime": "dsp",
-          "use_buffer": "true",
-          "performance_profile": "high_performance"
-        }
+      "config": {
+        "num_threads": "2",
+        "runtime": "dsp",
+        "use_buffer": "true",
+        "performance_profile": "high_performance"
+      }
     },
     {
-      "id": "ptgaze_mpiigaze",
-      "name": "MPIIGaze Gaze Estimator (ptgaze_mpiigaze)",
+      "id": "eye_landmark",
+      "name": "Third-party eye.dlc 17-point eye landmark (van233_eu, 1x96x96x1)",
       "backend": "snpe",
-      "model_path": "/vendor/etc/faceid/ptgaze_mpiigaze_int8.dlc",
+      "model_path": "/vendor/etc/faceid/eye.dlc",
       "load_strategy": "lazy",
       "inputs": [
         {
-          "name": "head_pose",
-          "shape": [1, 2],
-          "layout": "NC",
-          "pipeline": [
-            {"name": "face::mpiigaze_warp", "params": {"output": "head_pose", "quant_scale": "0.010729658417", "quant_offset": "-128", "equalize": "true"}}
-          ]
-        },
-        {
-          "name": "image",
-          "shape": [1, 36, 60, 1],
+          "name": "input",
+          "shape": [1, 96, 96, 1],
           "layout": "NHWC",
-          "pipeline": [
-            {"name": "face::mpiigaze_warp", "params": {"output": "image", "quant_scale": "0.003914599773", "quant_offset": "0", "equalize": "true"}}
-          ]
+          "dtype": "float32"
         }
       ],
       "outputs": [
-        {
-          "name": "gaze_angles",
-          "shape": [1, 2],
-          "dtype": "float32",
-          "pipeline": []
-        }
-      ],
-      "config":
-        {
-          "num_threads": "2",
-          "runtime": "dsp",
-          "use_buffer": "true",
-          "performance_profile": "high_performance"
-        }
-    },
-    {
-      "id": "behavior_mbv2",
-      "name": "Driver Behavior Classifier (MobileNetV2 ROI normal/smoking/phone)",
-      "backend": "snpe",
-      "model_path": "/vendor/etc/faceid/behavior_mbv2_v26r4qat2ep8_int8.dlc",
-      "load_strategy": "lazy",
-      "inputs": [
-        {
-          "name": "data",
-          "shape": [1, 160, 160, 3],
-          "layout": "NHWC",
-          "dtype": "uint8"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "logits",
-          "shape": [1, 3],
-          "dtype": "float32",
-          "pipeline": []
-        }
+        {"name": "output2", "shape": [1, 6, 6, 51], "dtype": "float32"}
       ],
       "config":
         {

@@ -285,7 +285,7 @@ class PreviewActivity : AppCompatActivity() {
         mFrameDistributor = FrameDistributor(
             frameSource = controller,
             frameProcessor = fp,
-            readFrame = { hwBuffer, w, h -> readHardwareBuffer(hwBuffer, w, h) },
+            readFrame = { hwBuffer, w, h, out -> readHardwareBuffer(hwBuffer, w, h, out) },
             algorithmEnabled = { mAlgorithmEnabled }
         ).also { it.attach() }
     }
@@ -535,8 +535,17 @@ class PreviewActivity : AppCompatActivity() {
 
             val faceId = result.faceId
             val enrolledTotal = mEnrollmentManager?.getCount() ?: 0
-            val displayText = getString(R.string.face_id_label) + " " + faceId +
-                    " (${String.format("%.1f", result.confidence * 100)}%)" +
+            val simText = if (result.matchSimilarity >= 0f) {
+                " (相似度 ${String.format("%.1f", result.matchSimilarity * 100)}%)"
+            } else ""
+            // 各类状态统一显示中文，避免界面出现英文标识
+            val faceIdShow = when (faceId) {
+                "unregistered" -> "未录入"
+                "detected" -> "检测到人脸"
+                "spoof" -> "疑似假脸"
+                else -> faceId
+            }
+            val displayText = getString(R.string.face_id_label) + " " + faceIdShow + simText +
                     " | 已录入: $enrolledTotal"
             mFaceIdText.text = displayText
 
@@ -556,6 +565,7 @@ class PreviewActivity : AppCompatActivity() {
                         type = overlayType,
                         confidence = result.confidence,
                         label = if (isNamed) faceId else null,
+                        similarity = if (isNamed) result.matchSimilarity else -1f,
                         keypoints = result.keypoints,
                         denseLandmarks = result.landmarks,
                         pitch = result.headposePitch,
@@ -657,10 +667,10 @@ class PreviewActivity : AppCompatActivity() {
     }
 
     /**
-     * JNI 调用读取 HardwareBuffer UYVY 数据到 ByteArray（快速 memcpy）。
+     * JNI 调用读取 HardwareBuffer 并在 native 侧转为 RGB888（NEON）。
      * 帧读取能力公共化为 NativeFrameReader（FACEP-011）。
      */
-    private fun readHardwareBuffer(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    private fun readHardwareBuffer(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 }

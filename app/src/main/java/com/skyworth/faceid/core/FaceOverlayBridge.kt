@@ -43,6 +43,12 @@ class FaceOverlayBridge(
     /** 功能模块分区。 */
     enum class Module { RECOGNITION, FATIGUE, DISTRACTION, BEHAVIOR, FUSION }
 
+    /** 连续无人脸帧计数（画框防抖，与各页面文本防抖同口径）。 */
+    private var mNoFaceCount = 0
+
+    /** 清框所需的连续无人脸帧数（≈5×48ms ≈ 240ms，避免单帧漏检导致画面闪烁）。 */
+    private val FACE_HIDE_THRESHOLD = 5
+
     /**
      * 更新裁剪窗口（黄色采样框）。
      * @param frameProcessor 算法帧处理器（提供裁剪偏移）。
@@ -83,9 +89,14 @@ class FaceOverlayBridge(
     ) {
         val rect = result.faceRect
         if (rect == null) {
-            overlayView.clearFaces()
+            // 无人脸防抖：连续 N 帧无结果才清框，单帧漏检时保持上一帧画面
+            mNoFaceCount++
+            if (mNoFaceCount >= FACE_HIDE_THRESHOLD) {
+                overlayView.clearFaces()
+            }
             return
         }
+        mNoFaceCount = 0
 
         // 按模块设置绘制模式（FACEP-011 功能划分：只画本模块关注内容）
         overlayView.drawMode = when (module) {
@@ -109,6 +120,77 @@ class FaceOverlayBridge(
     }
 
     /**
+     * 把算法透传的 [IFaceIDAlgorithm.FaceIDResult.behaviorDetBoxes] 组装成可绘制的检测目标列表。
+     *
+     * face-sdk 1.0.6 的行为模型（YOLO11）输出多个小目标框（睁眼/闭眼/抽烟/打电话），
+     * 每个框带类别与置信度。数量以 `behaviorDetCount` 为准，各类数组长度为其上限。
+     *
+     * @return 检测目标列表；无检测（未启用 BEHAVIOR 或该帧未检出）时返回 null。
+     */
+    private fun buildBehaviorDets(
+        result: IFaceIDAlgorithm.FaceIDResult
+    ): List<FaceOverlayView.FaceBox.BehaviorDet>? {
+        val count = result.behaviorDetCount
+        if (count <= 0) return null
+        val boxes = result.behaviorDetBoxes ?: return null
+        val classes = result.behaviorDetClasses
+        val scores = result.behaviorDetScores
+        val n = minOf(count, boxes.size)
+        val out = ArrayList<FaceOverlayView.FaceBox.BehaviorDet>(n)
+        for (i in 0 until n) {
+            val b = boxes[i]
+            if (b == null || b.size < 4) continue
+            out.add(
+                FaceOverlayView.FaceBox.BehaviorDet(
+                    rect = android.graphics.RectF(b[0], b[1], b[2], b[3]),
+                    classId = classes?.getOrNull(i) ?: -1,
+                    score = scores?.getOrNull(i) ?: 0f
+                )
+            )
+        }
+        return out.ifEmpty { null }
+    }
+
+    /**
+     * 组装左下角 6 罗盘的角度（**车辆系**口径，显示 Y+ 左 / P+ 抬头）。
+     *
+     * `[0]` = 头姿、`[1]` = 左眼、`[2]` = 右眼：
+     * - 头姿：`headDirYaw / headDirPitch`（SDK 车辆系头朝向方向角，
+     *   yaw 右+ → 取负为左+；pitch 低头- → 抬头+ 直接用）；
+     * - 眼部：算法层由 `gazeWorldDir` 换算的车辆系角度（无效眼 NaN → 罗盘 N/A）。
+     *
+     * 外参基准标定后，车辆系角度以标定姿态为 0 点，前后移动不再污染显示。
+     *
+     * @return first = yaw 数组、second = pitch 数组（长度均为 3）
+     */
+    private fun buildDialAngles(
+        result: IFaceIDAlgorithm.FaceIDResult
+    ): Pair<FloatArray, FloatArray> {
+        val headValid = result.headDirValid == 1f
+        val yaw = floatArrayOf(
+            if (headValid) -result.headDirYaw else Float.NaN,
+            Float.NaN,
+            Float.NaN
+        )
+        val pitch = floatArrayOf(
+            if (headValid) result.headDirPitch else Float.NaN,
+            Float.NaN,
+            Float.NaN
+        )
+        val eyeYaw = result.eyeGazeYaw
+        val eyePitch = result.eyeGazePitch
+        for (eye in 0 until 2) {
+            val eyeYawValue = eyeYaw?.getOrNull(eye)
+            val eyePitchValue = eyePitch?.getOrNull(eye)
+            if (eyeYawValue == null || !eyeYawValue.isFinite()) continue
+            if (eyePitchValue == null || !eyePitchValue.isFinite()) continue
+            yaw[1 + eye] = eyeYawValue
+            pitch[1 + eye] = eyePitchValue
+        }
+        return Pair(yaw, pitch)
+    }
+
+    /**
      * 按模块组装 FaceBox（只填充对应字段，其余用默认值 → 数据隔离）。
      *
      * @param rect 非空人脸框（由调用方解包）。
@@ -127,12 +209,23 @@ class FaceOverlayBridge(
             FaceOverlayView.FaceType.DETECTED
         else FaceOverlayView.FaceType.SPOOF
 
+        // 6 罗盘角度（仅 DISTRACTION 使用，按需计算一次）
+        val dialAngles = if (module == Module.DISTRACTION) buildDialAngles(result) else null
+
         return when (module) {
             Module.RECOGNITION -> FaceOverlayView.FaceBox(
                 rect = rect,
                 type = overlayType,
                 confidence = result.confidence,
-                label = if (isNamed) faceId else null
+                // 已识别显示姓名；其余状态一律用中文，不显示英文标识
+                label = when {
+                    isNamed -> faceId
+                    faceId == "unregistered" -> "未录入"
+                    faceId == "detected" -> "检测到人脸"
+                    faceId == "spoof" -> "疑似假脸"
+                    else -> null
+                },
+                similarity = if (isNamed) result.matchSimilarity else -1f
             )
 
             Module.FATIGUE -> FaceOverlayView.FaceBox(
@@ -150,9 +243,12 @@ class FaceOverlayBridge(
                 confidence = result.confidence,
                 // 5 关键点：分心需要绘制（头姿/视线箭头起点 + 紫色关键点）
                 keypoints = result.keypoints,
-                pitch = result.headposePitch,
-                yaw = result.headposeYaw,
-                roll = result.headposeRoll,
+                // 车辆系头姿角（外参基线标定后以标定姿态为 0 点）
+                pitch = if (result.headDirValid == 1f) result.headDirPitch
+                        else result.headposePitch,
+                yaw = if (result.headDirValid == 1f) result.headDirYaw
+                      else result.headposeYaw,
+                roll = result.headHwRot?.getOrNull(2) ?: result.headposeRoll,
                 gazeValid = result.gazeValid,
                 gazeYaw = result.gazeYaw,
                 gazePitch = result.gazePitch,
@@ -162,18 +258,30 @@ class FaceOverlayBridge(
                 // 头姿射线判定输出：视线 Z 轴高度（Y=680 交点高度）+ 分心点位
                 gazeZHeight = gazeZHeight,
                 pointId = pointId,
-                // face-sdk 1.0.3：MPIIGaze 眼图（右下角可视化）
+                // face-sdk 1.0.3：MPIIGaze 眼图（右下角可视化）。
+                // 1.0.7 的 eye.dlc 链路不产出该 patch（字段全 0），绘制自动跳过。
                 eyePatch = result.eyePatch,
                 eyePatchValid = result.eyePatchValid,
                 // 头朝向相对正视基准的偏差（俯视小罗盘）
-                headDeviation = result.headDeviation
+                headDeviation = result.headDeviation,
+                // face-sdk 1.0.7：眼球转动中心几何视线（17 点 + 转动中心 + 单眼箭头）
+                eyeLandmarks = result.eyeLandmarks,
+                eyeLandmarksValid = result.eyeLandmarksValid,
+                eyeIrisXY = result.eyeIrisXY,
+                eyeIrisValid = result.eyeIrisValid,
+                eyeCenterCam = result.eyeCenterCam,
+                eyeGazeCam = result.gazeCamDir,
+                // 左下角 6 罗盘：头姿 + 左右眼（相机系统一口径）
+                dialYaw = dialAngles?.first,
+                dialPitch = dialAngles?.second
             )
 
-            // 行为监测：仅画框，只需 rect/type/confidence，其余默认
+            // 行为监测：人脸框 + 行为检测目标框（face-sdk 1.0.6，粉色绘制）
             Module.BEHAVIOR -> FaceOverlayView.FaceBox(
                 rect = rect,
                 type = overlayType,
-                confidence = result.confidence
+                confidence = result.confidence,
+                behaviorDets = buildBehaviorDets(result)
             )
 
             // 融合监测（FACEP-018）：预览仅绘制头朝向罗盘（Y 偏航 / P 俯仰）。
@@ -185,7 +293,14 @@ class FaceOverlayBridge(
                 gazeDistracted = if (distractActive) 1f else 0f,
                 zoneId = result.zoneId,
                 // 头朝向相对正前方的偏差（Y/P 罗盘）
-                headDeviation = result.headDeviation
+                headDeviation = result.headDeviation,
+                // face-sdk 1.0.7：眼球转动中心几何视线（融合页同样绘制单眼箭头）
+                eyeLandmarks = result.eyeLandmarks,
+                eyeLandmarksValid = result.eyeLandmarksValid,
+                eyeIrisXY = result.eyeIrisXY,
+                eyeIrisValid = result.eyeIrisValid,
+                eyeCenterCam = result.eyeCenterCam,
+                eyeGazeCam = result.gazeCamDir
             )
         }
     }

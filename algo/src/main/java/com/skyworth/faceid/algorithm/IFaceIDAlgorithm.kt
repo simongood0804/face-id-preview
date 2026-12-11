@@ -74,8 +74,10 @@ interface IFaceIDAlgorithm {
         val eyeOpen: Boolean = false,
         /** 嘴巴是否张开（true=张嘴，false=闭嘴）。基于 68 点 MAR + 时序防抖判定。 */
         val mouthOpen: Boolean = false,
-        /** 眼睛连续开合度（0~1，1=全睁；FACEP-015 疲劳判定用，未检测人脸/地标缺失时=1）。 */
-        val eyeOpenRatio: Float = 1f,
+        // 注：原 `eyeOpenRatio`（眼睛连续开合度）已移除，不再对外输出。
+        // 睁/闭眼只看上面的 `eyeOpen` 布尔（SDK YOLO11 检测或本地滞回），避免与几何开合度
+        // 同屏显示出现「开合度 0.06 睁眼 / 1.00 闭眼」这类矛盾。该量仍在算法内部用于本地
+        // 滞回判定（EYE_CLOSE_RATIO/EYE_OPEN_RATIO）与诊断日志。
         /** 嘴部连续开合度（0~1，1=全张；FACEP-015 打哈欠判定用，未检测人脸/地标缺失时=0）。 */
         val mouthOpenRatio: Float = 0f,
         /** 活体得分（AAR FaceResult.liveness 透传；<0=不可用，>0.5=活体，否则疑似 spoof）。 */
@@ -86,13 +88,13 @@ interface IFaceIDAlgorithm {
         val headPose6d: FloatArray? = null,
         /** 头部姿态有效性（AAR FaceResult.headValid，1=有效，0=无效）。 */
         val headValid: Int = 0,
-        /** 球面视线-偏航角（AAR FaceResult.sphereYaw，单位度）。 */
+        /** 球面视线-偏航角（旧 SDK 口径；SDK 2.1 起已移除，保留占位以兼容旧调用）。 */
         val sphereYaw: Float = 0f,
-        /** 球面视线-俯仰角（AAR FaceResult.spherePitch，单位度）。 */
+        /** 球面视线-俯仰角（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val spherePitch: Float = 0f,
-        /** 球面视线-3 区域命中标记（AAR FaceResult.area3Hit）。 */
+        /** 球面视线-3 区域命中标记（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val area3Hit: Float = 0f,
-        /** 球面视线-有效性（AAR FaceResult.sphereValid）。 */
+        /** 球面视线-有效性（旧 SDK 口径；SDK 2.1 起已移除）。 */
         val sphereValid: Float = 0f,
         // ===== face-sdk 1.0.3 新增字段（当前仅透传备用，业务逻辑尚未消费）=====
         /**
@@ -180,8 +182,144 @@ interface IFaceIDAlgorithm {
         /** 行为类别（AAR FaceResult.behaviorClass=reserved[19]，需 flags&BEHAVIOR；算法定义：0=normal、1=smoking、2=phone）。 */
         val behaviorClass: Float = 0f,
         /** 行为类别概率分布（AAR FaceResult.behaviorProbs=reserved[20..22]：P(normal)/P(smoking)/P(phone)）。 */
-        val behaviorProbs: FloatArray? = null
+        val behaviorProbs: FloatArray? = null,
+        // ===== face-sdk 1.0.6 新增字段（行为目标检测 + 眼嘴开合度，仅透传）=====
+        /**
+         * 行为检测框（AAR FaceResult.behaviorDetBoxes），形状 [count][4]，
+         * 每行 `[x1, y1, x2, y2]` 像素坐标。仅在 behaviorMode == BEHAVIOR_MODE_DET 时有效。
+         */
+        val behaviorDetBoxes: Array<FloatArray>? = null,
+        /** 行为检测置信度（AAR FaceResult.behaviorDetScores），长度 = behaviorDetCount。 */
+        val behaviorDetScores: FloatArray? = null,
+        /**
+         * 行为检测类别（AAR FaceResult.behaviorDetClasses），长度 = behaviorDetCount。
+         * 取值见 [BehaviorDetClass]：0=睁眼、1=闭眼、2=抽烟、3=打电话。
+         */
+        val behaviorDetClasses: IntArray? = null,
+        /** 本帧检测到的行为目标数量（AAR FaceResult.behaviorDetCount，0 表示无目标或非 DET 模式）。 */
+        val behaviorDetCount: Int = 0,
+        /**
+         * 当前行为模式（AAR FaceResult.behaviorMode）：
+         * 0 = ROI 分类（[BEHAVIOR_MODE_ROI_CLS]，输出 behaviorClass/behaviorProbs）；
+         * 1 = 目标检测（[BEHAVIOR_MODE_DET]，输出 behaviorDet*）。
+         */
+        val behaviorMode: Int = 0,
+
+        // ===== 双方案对比（临时，用于实测哪套眼嘴判定更准；确认后可移除）=====
+        /**
+         * **本地方案**（68 点 EAR/MAR + 动态校准）判定的睁眼状态。
+         * 与 [eyeOpen]（算法方案）对照用；valid=false 时无意义。
+         */
+        val eyeOpenLocal: Boolean = true,
+        /** **本地方案**判定的张嘴状态，与 [mouthOpen]（算法方案）对照用。 */
+        val mouthOpenLocal: Boolean = false,
+        /** 本地 EAR/MAR 是否有有效估计（眼睑/嘴部区域齐全）。false 时 [eyeOpenLocal]/[mouthOpenLocal] 为兜底值。 */
+        val eyeMouthLocalValid: Boolean = false,
+        /** 算法给出的闭眼置信度（behaviorDetClasses 中 CLOSED_EYE 的最高分），未检出为 -1。 */
+        val eyeClosedScore: Float = -1f,
+        /** 算法给出的睁眼置信度（OPEN_EYE 的最高分），未检出为 -1。 */
+        val eyeOpenScore: Float = -1f,
+        /** 算法给出的张嘴度量（AAR FaceResult.mouthOpenRatio，SDK 内部标定）。 */
+        val mouthOpenRatioSdk: Float = 0f,
+        /**
+         * 人脸比对的余弦相似度（本帧与已录入库的最高相似度，0.0~1.0）。
+         * -1 表示本帧无有效比对结果（库为空 / 人脸过小 / 无人脸）。
+         */
+        val matchSimilarity: Float = -1f,
+
+        // ===== face-sdk 1.0.7：eye.dlc 17 点眼部 + 眼球转动中心几何视线 =====
+        /**
+         * 该帧视线是否走「头姿兜底 / 单眼插补」。
+         * `false` = 双眼几何视线融合（或标定前的眼/头加权），`true` = 数据不足退化。
+         */
+        val gazeFallback: Boolean = false,
+        /**
+         * 每眼 17 点眼部关键点（原图像素），`[0]`=左眼、`[1]`=右眼、`[e][k]`= `[x, y]`。
+         * 有效性看 [eyeLandmarksValid] 对应位（bit0 左眼、bit1 右眼）。
+         */
+        val eyeLandmarks: Array<Array<FloatArray>>? = null,
+        /** 17 点眼部关键点有效性：bit0 = 左眼、bit1 = 右眼。 */
+        val eyeLandmarksValid: Int = 0,
+        /**
+         * 每只眼的虹膜中心像素坐标（原图，含畸变），`[e]` = `[x, y]`。
+         * 与几何视线 `normalize(I - R)` 中的 I 同源，用于绘制「转动中心 → 虹膜中心」连线。
+         */
+        val eyeIrisXY: Array<FloatArray>? = null,
+        /** 眼部几何质量门控：bit0 = 左眼可信，bit1 = 右眼可信。 */
+        val eyeIrisValid: Int = 0,
+        /** 每眼虹膜中心相对眼角中点的水平偏移（无量纲）。 */
+        val eyeIrisU: FloatArray? = null,
+        /** 每眼虹膜中心相对眼角中点的竖直偏移（无量纲，正=图像下方）。 */
+        val eyeIrisV: FloatArray? = null,
+        /** 每眼相机系总俯仰（度，正=低头）。 */
+        val eyeTotalPitch: FloatArray? = null,
+        /** 每眼偏航（度）。标定转动中心后为相机系绝对视线角。 */
+        val eyeAngleYaw: FloatArray? = null,
+        /** 每眼眼动俯仰（度）= 总俯仰 − 头姿俯仰。 */
+        val eyeAnglePitch: FloatArray? = null,
+        /** 每眼滚转（度，调试用）。 */
+        val eyeAngleRoll: FloatArray? = null,
+        /**
+         * 每眼**视线偏航角**（度，显示口径 **Y+ 左**），由几何视线单位向量换算。
+         *
+         * 外参标定后（`gazeWorldValid == 1`）为**车辆系**角度（由 `gazeWorldDir`
+         * 换算，`-atan2(vx, vy)`）；否则回退相机系（由 `gazeCamDir` 换算，
+         * `atan2(-gx, -gz)`）。无效眼（`eyeIrisValid` 位为 0 或向量退化）为
+         * `NaN`——不要当成 0°（正前方）。
+         */
+        val eyeGazeYaw: FloatArray? = null,
+        /**
+         * 每眼**视线俯仰角**（度，显示口径 **P+ 抬头**）。
+         * 数据源与符号约定同 [eyeGazeYaw]；无效眼为 `NaN`。
+         */
+        val eyeGazePitch: FloatArray? = null
     ) {
+        /**
+         * 车辆系**融合视线**方向角（度，显示口径 **Y+ 左**）。
+         *
+         * 由两眼 `gazeWorldDir`（车辆系，外参标定后有效）平均后换算；
+         * 外参无效或两眼向量均退化（如 -50° 哨兵兜底帧）时为 `NaN`。
+         */
+        val gazeVehicleYaw: Float
+            get() = vehicleGazeAngles().first
+
+        /** 车辆系融合视线俯仰（度，P+ 抬头）；不可用为 `NaN`。 */
+        val gazeVehiclePitch: Float
+            get() = vehicleGazeAngles().second
+
+        /** 两眼车辆系视线向量平均 → (yaw, pitch)；不可用返回 NaN。 */
+        private fun vehicleGazeAngles(): Pair<Float, Float> {
+            val dirs = gazeWorldDir ?: return Pair(Float.NaN, Float.NaN)
+            if (gazeWorldValid != 1) return Pair(Float.NaN, Float.NaN)
+            var sumX = 0f
+            var sumY = 0f
+            var sumZ = 0f
+            var count = 0
+            for (eye in 0 until 2) {
+                val v = dirs.getOrNull(eye) ?: continue
+                if (v.size < 3) continue
+                val norm = Math.sqrt(
+                    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).toDouble()
+                )
+                if (norm < 0.5) continue
+                sumX += (v[0] / norm).toFloat()
+                sumY += (v[1] / norm).toFloat()
+                sumZ += (v[2] / norm).toFloat()
+                count++
+            }
+            if (count == 0) return Pair(Float.NaN, Float.NaN)
+            val norm = Math.sqrt(
+                (sumX * sumX + sumY * sumY + sumZ * sumZ).toDouble()
+            )
+            if (norm < 0.5) return Pair(Float.NaN, Float.NaN)
+            val yaw = -Math.toDegrees(
+                Math.atan2((sumX / norm).toDouble(), (sumY / norm).toDouble())
+            ).toFloat()
+            val pitch = Math.toDegrees(
+                Math.asin((sumZ / norm).toDouble().coerceIn(-1.0, 1.0))
+            ).toFloat()
+            return Pair(yaw, pitch)
+        }
         /** 头部姿态 6D 旋转（防御性拷贝，null 保持 null）。 */
         val headPose6dSafe: FloatArray? = headPose6d?.copyOf()
         // ===== face-sdk 1.0.3 新增字段的防御性拷贝（null 保持 null）=====
@@ -222,6 +360,18 @@ interface IFaceIDAlgorithm {
         val headDirSafe: FloatArray? = headDir?.copyOf()
         /** 行为类别概率分布（防御性拷贝）。 */
         val behaviorProbsSafe: FloatArray? = behaviorProbs?.copyOf()
+
+        // ===== face-sdk 1.0.7：眼部几何可用性便捷判断（避免误用全 0 数据）=====
+        /** 左眼虹膜几何可信（eyeIrisValid bit0）。 */
+        val leftEyeIrisValid: Boolean = (eyeIrisValid and 0x1) != 0
+        /** 右眼虹膜几何可信（eyeIrisValid bit1）。 */
+        val rightEyeIrisValid: Boolean = (eyeIrisValid and 0x2) != 0
+        /** 两眼虹膜几何均可信（基准标定优先选这类帧）。 */
+        val bothEyesIrisValid: Boolean = (eyeIrisValid and 0x3) == 0x3
+        /** 左眼 17 点眼部关键点可用（eyeLandmarksValid bit0）。 */
+        val leftEyeLandmarksValid: Boolean = (eyeLandmarksValid and 0x1) != 0
+        /** 右眼 17 点眼部关键点可用（eyeLandmarksValid bit1）。 */
+        val rightEyeLandmarksValid: Boolean = (eyeLandmarksValid and 0x2) != 0
 
         /** Face ID 唯一标识，不为 null。 */
         val faceId: String = faceId ?: ""
@@ -315,12 +465,12 @@ interface IFaceIDAlgorithm {
     fun headposeCorr2dIndex(k: Int): Int = -1
 
     /**
-     * 缓存一帧原始 UYVY 数据（供手动 dump 调试用）。
+     * 缓存一帧原始 RGB888 数据（供手动 dump 调试用）。
      *
      * 帧处理器在收到完整原始帧时调用。默认实现为空操作；
      * 支持 dump 调试的算法实现应重写此方法缓存最近一帧。
      */
-    fun dumpOriginalFrame(uyvyData: ByteArray, width: Int, height: Int) {
+    fun dumpOriginalFrame(rgbData: ByteArray, width: Int, height: Int) {
         // 默认无操作
     }
 
@@ -364,6 +514,45 @@ interface IFaceIDAlgorithm {
      */
     fun addEnrolledFace(name: String, emb: FloatArray): Boolean = false
 
+    // ------------------------------------------------------------
+    // FACEP-012：多角度录入（前 / 左 / 右，各存一个模板）
+    // ------------------------------------------------------------
+
+    /**
+     * 开始采集指定角度的多帧模板。
+     *
+     * @param slot 角度槽位（0=前 / 1=左 / 2=右）
+     * @return 成功进入采集返回 true；非录入态、槽位非法或该角度已采集返回 false
+     */
+    fun startSlotCapture(slot: Int): Boolean = false
+
+    /** 取消当前角度的采集。 */
+    fun cancelSlotCapture() {}
+
+    /** 指定角度是否已采集完成。 */
+    fun isSlotCaptured(slot: Int): Boolean = false
+
+    /** 已采集完成的角度数量（0~3）。 */
+    fun capturedSlotCount(): Int = 0
+
+    /** 前 / 左 / 右三个角度是否全部采集完成（可弹框命名）。 */
+    fun isAllSlotsCaptured(): Boolean = false
+
+    /** 最近一次完成采集的角度；-1 表示本轮尚无完成。 */
+    fun lastFinishedSlot(): Int = -1
+
+    /** 采集完成事件计数，每完成一个角度 +1（重复采集同一角度也会递增）。 */
+    fun finishedCounter(): Int = 0
+
+    /** 单个角度采集的目标帧数（供 UI 展示进度）。 */
+    fun slotCaptureFrames(): Int = 0
+
+    /**
+     * 保存当前已采集的多角度模板。
+     * @return 成功返回 true；空名/重名、或尚无角度采集完成返回 false
+     */
+    fun addEnrolledFace(name: String): Boolean = false
+
     /** 删除一个已录入的人脸。返回是否成功删除。 */
     fun deleteFace(name: String): Boolean = false
 
@@ -375,4 +564,103 @@ interface IFaceIDAlgorithm {
      * 默认返回空集；实现可返回异兽名等候选。
      */
     fun defaultNameCandidates(): List<String> = emptyList()
+
+    /**
+     * 切换眼睛/嘴巴判定来源（方案对比用）。
+     *
+     * @param useLocal `true` = 本地 68 点几何（EAR/MAR + 动态校准）；
+     *                 `false` = 算法输出（face-sdk 1.0.6 YOLO11 四类检测 + SDK mouthOpen）。
+     *
+     * 默认空实现，供不支持该开关的实现忽略。
+     */
+    fun setLocalEyeMouthEnabled(useLocal: Boolean) {
+        // 默认忽略
+    }
+
+    /**
+     * 导出眼嘴动态校准状态（FACEP-020：录制起始快照写入 meta，回放恢复基准）。
+     *
+     * 默认返回 null，表示实现不支持状态复现。
+     */
+    fun exportEyeMouthCalibration(): FloatArray? = null
+
+    /**
+     * 恢复眼嘴动态校准状态（回放重跑前调用，使开合度与录制时同基准）。
+     *
+     * 默认空实现。
+     */
+    fun restoreEyeMouthCalibration(state: FloatArray?) {
+        // 默认忽略
+    }
+
+    // ============================================================
+    // 视线基准（base）标定 —— face-sdk 1.0.7 眼球转动中心模型
+    // 默认空实现；支持 eye.dlc 几何视线的实现应重写（见 FaceIDAlgorithmImpl）。
+    // 基准是**进程级共享**：在分心监测页标定一次，融合监测页直接复用。
+    // ============================================================
+
+    /** 当前生效的视线基准；未标定为 null。 */
+    fun currentGazeBase(): GazeBaseCalibration? = null
+
+    /** 是否正在采集基准帧。 */
+    fun isGazeBaseCapturing(): Boolean = false
+
+    /**
+     * 开始采集视线基准。
+     *
+     * 实现约定：调用后由算法线程在后续帧里挑一帧质量最好的正视帧，
+     * 采满/超时后自动完成标定并回调（[onGazeBaseChanged] 或 UI 轮询）。
+     */
+    fun beginGazeBaseCapture() {}
+
+    /** 取消采集（不生成基准）。 */
+    fun cancelGazeBaseCapture() {}
+
+    /** 采集进度 0.0 ~ 1.0（UI 进度提示用）。 */
+    fun gazeBaseProgress(): Float = 0f
+
+    /** 采集窗口内已收集的候选帧数。 */
+    fun gazeBaseCandidateFrames(): Int = 0
+
+    /** 最近一次采集被放弃的原因（UI 提示用）；无异常时为 null。 */
+    fun gazeBaseRejectReason(): String? = null
+
+    /** 基准变化回调（标定成功时触发，可能在算法线程）。 */
+    var onGazeBaseChanged: ((GazeBaseCalibration) -> Unit)?
+
+    /**
+     * 当前生效的相机内参 `[fx, fy, cx, cy, width, height]`（来自标定文件）。
+     *
+     * 供展示层把 `eyeCenterCam`（3D，mm）投影回原图绘制视线箭头。
+     * 默认返回 null；支持投影的实现应重写。
+     */
+    fun cameraIntrinsic(): FloatArray? = null
+
+    /**
+     * 当前生效的相机畸变 `[k1, k2, p1, p2]`。
+     *
+     * 3D 点由去畸变射线反投影得到，投影回原图需再施加该畸变模型。
+     * 默认返回 null（按零畸变处理）；支持投影的实现应重写。
+     */
+    fun cameraDistortion(): FloatArray? = null
+
+    companion object {
+        /** 行为模式：ROI 分类（输出 behaviorClass / behaviorProbs）。对应 AAR BEHAVIOR_MODE_ROI_CLS=0。 */
+        const val BEHAVIOR_MODE_ROI_CLS = 0
+
+        /** 行为模式：目标检测（输出 behaviorDet*，可同时给出多个目标的框与类别）。对应 AAR BEHAVIOR_MODE_DET=1。 */
+        const val BEHAVIOR_MODE_DET = 1
+
+        /** 行为检测类别：睁眼。对应 AAR BEHAVIOR_DET_OPEN_EYE=0。 */
+        const val BEHAVIOR_DET_OPEN_EYE = 0
+
+        /** 行为检测类别：闭眼。对应 AAR BEHAVIOR_DET_CLOSED_EYE=1。 */
+        const val BEHAVIOR_DET_CLOSED_EYE = 1
+
+        /** 行为检测类别：抽烟。对应 AAR BEHAVIOR_DET_SMOKING=2。 */
+        const val BEHAVIOR_DET_SMOKING = 2
+
+        /** 行为检测类别：打电话。对应 AAR BEHAVIOR_DET_PHONE=3。 */
+        const val BEHAVIOR_DET_PHONE = 3
+    }
 }

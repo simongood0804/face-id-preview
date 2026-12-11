@@ -9,8 +9,8 @@ import com.skyworth.faceid.algorithm.FrameProcessor
  *
  * 统一管理"帧源 → 算法帧处理"的分发路径：
  * - 从 [FrameSource] 接收原始帧（HardwareBuffer）；
- * - 通过 [readFrame] 在帧有效期内立即读取数据为 ByteArray；
- * - 提交给 [FrameProcessor] 做 ROI 裁剪 + 算法推理。
+ * - 通过 [readFrame] 在帧有效期内立即读取并转换为 **RGB888**（native 侧完成）；
+ * - 提交给 [FrameProcessor] 做算法推理。
  *
  * 设计目标：
  * - **解耦**：帧源与算法处理不直接持有对方引用，通过本分发器桥接；
@@ -23,8 +23,9 @@ import com.skyworth.faceid.algorithm.FrameProcessor
 class FrameDistributor(
     private val frameSource: FrameSource,
     private val frameProcessor: FrameProcessor,
-    /** 读取 HardwareBuffer 数据为 ByteArray（须在帧有效期内调用，通常在 GL/帧线程）。 */
-    private val readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int) -> ByteArray?,
+    /** 把 HardwareBuffer 转换为 RGB888 写入调用方缓冲；返回 false 表示黑帧/失败。 */
+    private val readFrame: (hwBuffer: HardwareBuffer, width: Int, height: Int,
+                            rgbOut: ByteArray) -> Boolean,
     /** 算法是否启用的查询（动态开关）。 */
     private val algorithmEnabled: () -> Boolean
 ) {
@@ -86,22 +87,38 @@ class FrameDistributor(
      */
     private fun onFrame(hwBuffer: HardwareBuffer, frameW: Int, frameH: Int) {
         if (!algorithmEnabled()) return  // 算法关闭，跳过处理
+        val recvMs = android.os.SystemClock.elapsedRealtime()
         frameWidth = frameW
         frameHeight = frameH
 
-        // 在帧有效期内读取 buffer 数据（buffer 此时有效）
-        val data = try {
-            readFrame(hwBuffer, frameW, frameH)
+        // 从池里取缓冲（避免每帧 6.2MB 分配）；池耗尽直接丢帧，不阻塞帧线程
+        val rgb = RgbFramePool.acquire(frameW * frameH * 3)
+        if (rgb == null) {
+            Log.w(TAG, "onFrame: rgb pool exhausted, drop ${frameW}x${frameH}")
+            return
+        }
+
+        // 在帧有效期内读取 buffer 并转 RGB（native，转换耗时计入 [PERF] 的"转换"）
+        val t0 = System.currentTimeMillis()
+        val ok = try {
+            readFrame(hwBuffer, frameW, frameH, rgb)
         } catch (e: Exception) {
             Log.e(TAG, "onFrame: read buffer failed", e)
-            null
+            false
         }
-        if (data == null) return
+        val prepMs = System.currentTimeMillis() - t0
+        if (!ok) {
+            RgbFramePool.release(rgb)
+            return
+        }
 
         try {
-            frameProcessor.submitFrame(data, frameW, frameH)
+            frameProcessor.submitFrame(rgb, frameW, frameH, prepMs, recvMs) {
+                RgbFramePool.release(it)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "onFrame: submit frame failed", e)
+            RgbFramePool.release(rgb)
         }
     }
 }

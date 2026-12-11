@@ -69,6 +69,9 @@ class RecognitionActivity : AppCompatActivity() {
     /** 当前识别显示（仅在人脸变化时更新，避免每帧刷 UI）。 */
     private var mLastFaceId: String = ""
 
+    /** 连续无人脸帧计数（文本防抖，与画框防抖同口径）。 */
+    private var mNoFaceCount = 0
+
     /** 当前已导入人脸数量（仅数量变化时更新，避免每帧刷 UI）。 */
     private var mLastEnrolledCount = -1
 
@@ -80,6 +83,21 @@ class RecognitionActivity : AppCompatActivity() {
 
     /** FACEP-012：命名弹框是否已弹出（避免每帧重复弹）。 */
     private var mEnrollDialogShown = false
+
+    /** FACEP-012：多角度录入引导区（前 / 左 / 右三个按钮）。 */
+    private lateinit var mEnrollSlotLayout: View
+
+    /** FACEP-012：三个角度按钮，下标与算法槽位一致（0=前 / 1=左 / 2=右）。 */
+    private val mSlotBtns = arrayOfNulls<Button>(SLOT_COUNT)
+
+    /** FACEP-012：各角度是否已采集完成。 */
+    private val mSlotCaptured = BooleanArray(SLOT_COUNT)
+
+    /** FACEP-012：当前正在采集的角度；-1 表示未在采集。 */
+    private var mActiveSlot = -1
+
+    /** FACEP-012：已处理的采集完成事件计数（重复采集也能被识别）。 */
+    private var mHandledFinishCounter = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -93,6 +111,18 @@ class RecognitionActivity : AppCompatActivity() {
         mManageFacesBtn = findViewById(R.id.btn_manage_faces)
         findViewById<Button>(R.id.btn_back_home).setOnClickListener {
             finish()
+        }
+
+        mEnrollSlotLayout = findViewById(R.id.layout_enroll_slots)
+        val slotIds = intArrayOf(
+            R.id.btn_enroll_slot_front,
+            R.id.btn_enroll_slot_left,
+            R.id.btn_enroll_slot_right
+        )
+        for (slot in 0 until SLOT_COUNT) {
+            val btn = findViewById<Button>(slotIds[slot])
+            btn.setOnClickListener { onSlotClick(slot) }
+            mSlotBtns[slot] = btn
         }
 
         mStartEnrollBtn.setOnClickListener { onStartEnrollClick() }
@@ -189,11 +219,11 @@ class RecognitionActivity : AppCompatActivity() {
 
     /** 停止预览并释放引用计数。 */
     private fun stopPreview() {
-        // 若处于录入模式，先退出，避免状态残留到下次进入
+        // 若处于录入模式，先退出并恢复 UI（隐藏角度按钮、复位"开始录入"文字），
+        // 否则下次进入页面会残留三个已采集/采集中按钮却无法操作
         if (mIsEnrolling) {
             mAlgoSession?.algorithm()?.stopManualEnrollment()
-            mIsEnrolling = false
-            mEnrollDialogShown = false
+            exitEnrollment()
         }
         try {
             mBridge?.clearFaces()
@@ -217,9 +247,10 @@ class RecognitionActivity : AppCompatActivity() {
         val imgH = distributor?.frameHeight ?: ORIGINAL_HEIGHT
         mBridge?.setFaces(result, false, FaceOverlayBridge.Module.RECOGNITION, imgW, imgH)
 
-        // FACEP-012：录入模式下，采集成功 → 弹命名框
+        // FACEP-012：录入模式下刷新各角度采集状态；三个角度齐备 → 弹命名框
         if (mIsEnrolling) {
-            if (result.enrollmentReady && !mEnrollDialogShown) {
+            refreshSlotProgress()
+            if (!mEnrollDialogShown && isAllSlotsCaptured()) {
                 mEnrollDialogShown = true
                 showNameDialog()
             }
@@ -227,12 +258,22 @@ class RecognitionActivity : AppCompatActivity() {
         }
 
         val faceId = result.faceId
+        // 无人脸防抖：连续 N 帧无结果才切到"无人脸"，单帧漏检保持上一帧显示
+        if (faceId.isEmpty()) {
+            mNoFaceCount++
+            if (mNoFaceCount < FACE_HIDE_THRESHOLD) {
+                updateEnrolledCount()
+                return
+            }
+        } else {
+            mNoFaceCount = 0
+        }
         if (faceId != mLastFaceId) {
             mLastFaceId = faceId
             mFaceIdText.text = when {
                 faceId.isEmpty() -> "无人脸"
-                faceId == "detected" -> "检测到人脸（未识别）"
-                faceId == "spoof" -> "疑似照片/翻拍"
+                faceId == "detected" -> "检测到人脸"
+                faceId == "spoof" -> "疑似假脸"
                 faceId == "unregistered" -> getString(R.string.unregistered_face)
                 else -> "识别: $faceId"
             }
@@ -448,28 +489,114 @@ class RecognitionActivity : AppCompatActivity() {
     // FACEP-012：手动录入 / 人脸管理
     // ============================================================
 
-    /** 「开始录入 / 取消录入」按钮。 */
+    /** 「开始录入 / 取消录入」按钮：先显示前 / 左 / 右三个引导按钮，不立即采集。 */
     private fun onStartEnrollClick() {
         val algo = mAlgoSession?.algorithm() ?: return
         if (!mIsEnrolling) {
             algo.startManualEnrollment()
             mIsEnrolling = true
             mEnrollDialogShown = false
+            resetSlotButtons()
             mEnrollStatusText.visibility = View.VISIBLE
+            mEnrollStatusText.text = getString(R.string.enroll_slot_hint)
+            mEnrollSlotLayout.visibility = View.VISIBLE
             mStartEnrollBtn.text = getString(R.string.enroll_cancel)
-            mFaceIdText.text = getString(R.string.enroll_prompt)
-            Toast.makeText(this, R.string.enroll_prompt, Toast.LENGTH_SHORT).show()
+            mFaceIdText.text = getString(R.string.enroll_slot_hint)
             Log.i(TAG, "manual enrollment started")
         } else {
+            algo.cancelSlotCapture()
             algo.stopManualEnrollment()
             exitEnrollment()
         }
     }
 
+    /**
+     * 点击某个角度按钮：开始（或重新开始）采集该角度；正在采集该角度则取消。
+     *
+     * 已采集过的角度再次点击 = 重新采集，完成后覆盖旧模板。
+     */
+    private fun onSlotClick(slot: Int) {
+        val algo = mAlgoSession?.algorithm() ?: return
+        if (!mIsEnrolling) return
+
+        // 再次点击正在采集的角度 = 取消本次采集（已采集的旧模板保留）
+        if (mActiveSlot == slot) {
+            algo.cancelSlotCapture()
+            mActiveSlot = -1
+            updateSlotButton(slot)
+            mEnrollStatusText.text = getString(R.string.enroll_slot_hint)
+            return
+        }
+
+        if (!algo.startSlotCapture(slot)) return
+        // 切换角度时恢复上一个按钮文案
+        if (mActiveSlot >= 0 && mActiveSlot != slot) {
+            updateSlotButton(mActiveSlot)
+        }
+        mActiveSlot = slot
+        mSlotBtns[slot]?.text = getString(R.string.enroll_slot_capturing)
+        mEnrollStatusText.text = getString(R.string.enroll_slot_active, slotLabel(slot))
+        Log.i(TAG, "slot capture started: $slot")
+    }
+
+    /** 按算法侧的完成事件刷新三个按钮与状态文案（每帧调用，仅事件变化时更新）。 */
+    private fun refreshSlotProgress() {
+        val algo = mAlgoSession?.algorithm() ?: return
+        val counter = algo.finishedCounter()
+        if (counter != mHandledFinishCounter) {
+            mHandledFinishCounter = counter
+            val slot = algo.lastFinishedSlot()
+            if (slot in 0 until SLOT_COUNT) {
+                mSlotCaptured[slot] = true
+                mSlotBtns[slot]?.text = getString(R.string.enroll_slot_done, slotLabel(slot))
+                if (mActiveSlot == slot) mActiveSlot = -1
+                mEnrollStatusText.text = getString(R.string.enroll_slot_finished, slotLabel(slot))
+                Log.i(TAG, "slot captured: $slot")
+            }
+        }
+        if (mActiveSlot < 0 && mSlotCaptured.all { it }) {
+            mEnrollStatusText.text = getString(R.string.enroll_slot_all_done)
+        }
+    }
+
+    /** 按采集状态刷新单个角度按钮文案（已采集显示 ✓，未采集显示角度名）。 */
+    private fun updateSlotButton(slot: Int) {
+        mSlotBtns[slot]?.text = if (mSlotCaptured[slot]) {
+            getString(R.string.enroll_slot_done, slotLabel(slot))
+        } else {
+            slotLabel(slot)
+        }
+    }
+
+    /** 重置三个角度按钮到未采集状态，并同步完成事件游标。 */
+    private fun resetSlotButtons() {
+        mActiveSlot = -1
+        mHandledFinishCounter = mAlgoSession?.algorithm()?.finishedCounter() ?: 0
+        for (slot in 0 until SLOT_COUNT) {
+            mSlotCaptured[slot] = false
+            mSlotBtns[slot]?.text = slotLabel(slot)
+        }
+    }
+
+    /** 角度槽位对应的名称文案。 */
+    private fun slotLabel(slot: Int): String = getString(
+        when (slot) {
+            SLOT_FRONT -> R.string.enroll_slot_front
+            SLOT_LEFT -> R.string.enroll_slot_left
+            else -> R.string.enroll_slot_right
+        }
+    )
+
+    /** 三个角度是否全部采集完成（算法侧判定）。 */
+    private fun isAllSlotsCaptured(): Boolean =
+        mAlgoSession?.algorithm()?.isAllSlotsCaptured() ?: false
+
     /** 退出录入模式（取消或保存完成），恢复 UI。 */
     private fun exitEnrollment() {
         mIsEnrolling = false
         mEnrollDialogShown = false
+        mActiveSlot = -1
+        mEnrollSlotLayout.visibility = View.GONE
         mEnrollStatusText.visibility = View.GONE
         mStartEnrollBtn.text = getString(R.string.btn_start_enroll)
         mFaceIdText.text = getString(R.string.face_id_label)
@@ -479,8 +606,8 @@ class RecognitionActivity : AppCompatActivity() {
 
     /** 弹出命名对话框（录入采集成功）。 */
     private fun showNameDialog() {
-        val emb = mAlgoSession?.algorithm()?.pendingEmbedding() ?: run {
-            // 无待命名特征：重置标志，等待下一帧
+        if (mAlgoSession?.algorithm() == null) {
+            // 算法未就绪：重置标志，避免重复弹框
             mEnrollDialogShown = false
             return
         }
@@ -505,7 +632,7 @@ class RecognitionActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 val algo = mAlgoSession?.algorithm() ?: return@setOnClickListener
-                if (!algo.addEnrolledFace(name, emb)) {
+                if (!algo.addEnrolledFace(name)) {
                     Toast.makeText(this, R.string.enroll_name_duplicate, Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
@@ -550,12 +677,21 @@ class RecognitionActivity : AppCompatActivity() {
         }
     }
 
-    /** JNI 帧读取（复用 NativeFrameReader 公共能力）。 */
-    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    /** JNI 帧读取（复用 NativeFrameReader 公共能力，写入调用方提供的复用缓冲）。 */
+    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 
     companion object {
+        /** FACEP-012：录入角度槽位（与算法侧 FaceEnrollmentManager.SLOT_* 保持一致）。 */
+        private const val SLOT_FRONT = 0
+        private const val SLOT_LEFT = 1
+        private const val SLOT_RIGHT = 2
+        private const val SLOT_COUNT = 3
+
+        /** 无人脸防抖：连续无结果帧数达到该值才切换显示（≈5×48ms ≈ 240ms）。 */
+        private const val FACE_HIDE_THRESHOLD = 5
+
         /** 原始帧尺寸（DMS 摄像头），算法结果坐标基于此缩放显示。 */
         private const val ORIGINAL_WIDTH = 1600
         private const val ORIGINAL_HEIGHT = 1300

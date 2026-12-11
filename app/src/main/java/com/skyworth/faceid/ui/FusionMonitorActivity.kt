@@ -6,21 +6,18 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.widget.Button
-import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
-import com.skyworth.faceid.behavior.BehaviorStateMachine
 import com.skyworth.faceid.core.AlgoSession
 import com.skyworth.faceid.core.FaceOverlayBridge
 import com.skyworth.faceid.core.FrameSession
 import com.skyworth.faceid.core.NativeFrameReader
-import com.skyworth.faceid.fatigue.FatigueRule
 import com.skyworth.faceid.fatigue.FatigueRuleLoader
-import com.skyworth.faceid.fatigue.FatigueStateMachine
 import com.skyworth.faceid.bus.BusHub
 import com.skyworth.faceid.bus.BusPublisher
 import com.skyworth.faceid.signal.DistractionSourceStore
 import com.skyworth.faceid.signal.SignalDispatcher
+import com.skyworth.faceid.telemetry.LanTelemetryUi
 import com.skyworth.faceid.zone.HeadRayZoneDetector
 import com.skyworth.faceid.R
 
@@ -40,15 +37,8 @@ class FusionMonitorActivity : AppCompatActivity() {
 
     private lateinit var mSurface: GLSurfaceView
 
-    // 左侧信息面板
-    private lateinit var mRecResult: TextView
-    private lateinit var mRecConfidence: TextView
-    private lateinit var mRecEnrolled: TextView
-    private lateinit var mFatigueLevel: TextView
-    private lateinit var mFatigueEye: TextView
-    private lateinit var mFatigueMouth: TextView
-    private lateinit var mDistractionZone: TextView
-    private lateinit var mBehaviorResult: TextView
+    /** 结果条目面板（与回放页录制模式共用同一布局与渲染口径）。 */
+    private lateinit var mPanel: FusionResultPanel
 
     private var mAlgoSession: AlgoSession? = null
     private var mFrameSession: FrameSession? = null
@@ -59,23 +49,11 @@ class FusionMonitorActivity : AppCompatActivity() {
      */
     private var mDispatcher: SignalDispatcher? = null
 
+    /** 头姿/视线局域网传输（UDP → PC Rerun 虚拟座舱）。 */
+    private var mTelemetry: LanTelemetryUi? = null
+
     private var mAlgorithmEnabled = true
     private var mRendererSet = false
-
-    /** 最近一次**确认后**的行为类别（仅变化时刷新 UI；-1=未初始化）。 */
-    private var mLastBehaviorClass = -1
-
-    /** 最近一次分心点位编号（仅变化时刷新；-1=未命中）。 */
-    private var mLastZone = -1
-
-    /** 最近一次分心标志（仅变化时刷新）。 */
-    private var mLastDistracted = false
-
-    /** 最近一次已录入数量（仅数量变化时刷新，避免每帧刷 UI）。 */
-    private var mLastEnrolledCount = -1
-
-    /** 无人脸连续计数（用于识别区"未检测到"展示）。 */
-    private var mNoFaceCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,14 +61,8 @@ class FusionMonitorActivity : AppCompatActivity() {
 
         mSurface = findViewById(R.id.preview_surface)
 
-        mRecResult = findViewById(R.id.tv_rec_result)
-        mRecConfidence = findViewById(R.id.tv_rec_confidence)
-        mRecEnrolled = findViewById(R.id.tv_rec_enrolled)
-        mFatigueLevel = findViewById(R.id.tv_fatigue_level)
-        mFatigueEye = findViewById(R.id.tv_fatigue_eye)
-        mFatigueMouth = findViewById(R.id.tv_fatigue_mouth)
-        mDistractionZone = findViewById(R.id.tv_distraction_zone)
-        mBehaviorResult = findViewById(R.id.tv_behavior_result)
+        // 结果条目：共享布局 + 共享渲染（与回放页录制模式完全一致）
+        mPanel = FusionResultPanel(this, findViewById(R.id.fusion_result_panel))
 
         findViewById<Button>(R.id.btn_back_home).setOnClickListener {
             finish()
@@ -102,6 +74,14 @@ class FusionMonitorActivity : AppCompatActivity() {
         val rule = FatigueRuleLoader.loadFromAssets(this)
         AlgoSession.get().fatigueRuleProvider = { rule }
         Log.i(TAG, "onCreate: fatigue rule provider set (levels=${rule.levels.size})")
+
+        // 局域网传输：开始/停止 + 目标地址（PC 上的 Rerun 虚拟座舱）
+        mTelemetry = LanTelemetryUi(
+            this,
+            findViewById(R.id.btn_lan_telemetry),
+            findViewById(R.id.btn_lan_target),
+            findViewById(R.id.tv_lan_status)
+        )
 
         Log.i(TAG, "onCreate: done")
     }
@@ -129,6 +109,8 @@ class FusionMonitorActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopPreview()
+        mTelemetry?.dispose()
+        mTelemetry = null
         super.onDestroy()
     }
 
@@ -152,8 +134,15 @@ class FusionMonitorActivity : AppCompatActivity() {
             frame.acquire(algo.frameProcessor()) { mAlgorithmEnabled }
             mFrameSession = frame
 
-            // 渲染桥接（融合：仅 Y/P 两个头朝向罗盘）
+            // 渲染桥接（融合：仅 Y/P 两个头朝向罗盘 + 单眼几何视线箭头）
             mBridge = FaceOverlayBridge(findViewById(R.id.face_overlay))
+
+            // 3D→2D 投影参数（绘制「转动中心 → 虹膜 → 视线箭头」）
+            val overlayView = findViewById<com.skyworth.faceid.render.FaceOverlayView>(R.id.face_overlay)
+            overlayView.setProjection(
+                algo.algorithm().cameraIntrinsic(),
+                algo.algorithm().cameraDistortion()
+            )
 
             // 分心信号链路：与分心监测页保持完全一致（头姿射线判定，不用 SDK gazeDistracted）
             val hub = BusHub()
@@ -168,6 +157,7 @@ class FusionMonitorActivity : AppCompatActivity() {
             // 5. 算法结果回调 → 聚合展示识别/疲劳/分心/行为
             algo.setResultCallback { result ->
                 mDispatcher?.processAlgorithmResult(result)
+                mTelemetry?.offer(result)
                 runOnUiThread { onAlgorithmResult(result) }
             }
 
@@ -193,151 +183,8 @@ class FusionMonitorActivity : AppCompatActivity() {
         // 1. 预览 overlay（融合：仅 Y/P 头朝向罗盘）
         mBridge?.setFaces(result, distractActive, FaceOverlayBridge.Module.FUSION, frameW, frameH)
 
-        // 疲劳判定：由共享层 AlgoSession 在算法结果入口统一喂入（FACEP-019），
-        // 本页只读取输出，不再自己 update；hasFace 用于面板展示与无人脸防抖。
-        val hasFace = result.faceRect != null
-        val fatigueOut = mAlgoSession?.lastFatigueOutput
-
-        if (!hasFace) {
-            // 无人脸：清空 overlay（setFaces 内部已 clearFaces）；各面板防抖置为"未检测到"
-            mNoFaceCount++
-            if (mNoFaceCount >= 5) {
-                mRecResult.text = getString(R.string.fusion_no_face)
-                mRecConfidence.text = ""
-                mFatigueLevel.text = ""
-                mFatigueEye.text = ""
-                mFatigueMouth.text = ""
-                mBehaviorResult.text = ""
-                mDistractionZone.text = ""
-                // 重置"仅变化刷新"的缓存，避免重检测到人脸但值相同时不刷新
-                mLastZone = -1
-                mLastBehaviorClass = -1
-            }
-            return
-        }
-        mNoFaceCount = 0
-
-        // 2. 人脸识别结果
-        updateRecognitionPanel(result)
-
-        // 3. 疲劳结果（外部状态机判定的多级疲劳等级 + 实时开合度）
-        updateFatiguePanel(result, fatigueOut)
-
-        // 4. 分心面板（与分心监测页同源：头姿射线判定）
-        updateDistractionPanel()
-
-        // 5. 行为结果（仅变化刷新）
-        updateBehaviorPanel(result)
-    }
-
-    /** 人脸识别面板。 */
-    private fun updateRecognitionPanel(result: IFaceIDAlgorithm.FaceIDResult) {
-        val faceId = result.faceId
-
-        // 已录入数：仅在数量变化时刷新（getCount 内存计数，但避免每帧 setText）
-        val enrolledTotal = mAlgoSession?.algorithm()?.getEnrolledCount() ?: 0
-        if (enrolledTotal != mLastEnrolledCount) {
-            mLastEnrolledCount = enrolledTotal
-            mRecEnrolled.text = getString(R.string.fusion_rec_enrolled, enrolledTotal)
-        }
-
-        // 识别结果：无人脸时防抖置"未检测到"（mRecResult/mRecConfidence 由外层处理）
-        if (faceId.isEmpty()) {
-            return
-        }
-        // faceId 语义：detected(未录入)/spoof(疑似假脸)/unregistered(有效未录入)/姓名
-        val displayName = when (faceId) {
-            "detected" -> "未录入人脸"
-            "spoof" -> "疑似活体攻击 (spoof)"
-            "unregistered" -> "有效人脸（未录入）"
-            else -> faceId
-        }
-        mRecResult.text = getString(R.string.fusion_rec_face, displayName)
-        mRecConfidence.text = getString(R.string.fusion_rec_conf,
-            String.format("%.1f%%", result.confidence * 100f))
-    }
-
-    /** 疲劳面板（外部状态机判定的多级等级 + 实时开合度/眼嘴状态）。 */
-    private fun updateFatiguePanel(result: IFaceIDAlgorithm.FaceIDResult,
-                                   fatigueOut: FatigueStateMachine.FatigueOutput?) {
-        val eyeText = if (result.eyeOpen) getString(R.string.fusion_eye_open)
-            else getString(R.string.fusion_eye_closed)
-        val mouthText = if (result.mouthOpen) getString(R.string.fusion_mouth_open)
-            else getString(R.string.fusion_mouth_closed)
-
-        mFatigueEye.text = getString(R.string.fusion_fatigue_eye, eyeText, result.eyeOpenRatio)
-        mFatigueMouth.text = getString(R.string.fusion_fatigue_mouth, mouthText, result.mouthOpenRatio)
-
-        // 疲劳等级：复用外部引擎(轻度/中度/重度/正常)的判定结果。
-        val levelName = fatigueOut?.let { levelText(it.level) } ?: "正常"
-        mFatigueLevel.text = getString(R.string.fusion_fatigue_level, levelName)
-    }
-
-    /** 疲劳等级中文名（与独立疲劳模块 FatigueActivity 一致）。 */
-    private fun levelText(level: FatigueRule.Level): String = when (level) {
-        FatigueRule.Level.NONE -> "正常"
-        FatigueRule.Level.LIGHT -> "轻度疲劳"
-        FatigueRule.Level.MODERATE -> "中度疲劳"
-        FatigueRule.Level.SEVERE -> "重度疲劳"
-    }
-
-    /**
-     * 分心面板（仅变化刷新）。
-     *
-     * 判定与分心监测页保持一致：使用 [SignalDispatcher] 头姿射线的结果
-     * （`lastDistraction.distracted` + `lastPointId`），不再使用 SDK 的
-     * `gazeDistracted` / `zoneId`。
-     */
-    private fun updateDistractionPanel() {
-        val dispatch = mDispatcher ?: return
-        val distracted = dispatch.lastDistraction?.distracted ?: false
-        val pointId = dispatch.lastPointId
-        val zHeight = dispatch.lastGazeZHeight
-
-        if (distracted == mLastDistracted && pointId == mLastZone) return
-        mLastDistracted = distracted
-        mLastZone = pointId
-
-        val distText = if (distracted) "⚠ 分心" else "专注"
-        val pointText = if (pointId > 0) "点$pointId" else "-"
-        val zText = if (zHeight.isNaN()) "--" else "%.0fmm".format(zHeight)
-        mDistractionZone.text = getString(R.string.fusion_zone_hint,
-            "$distText | 点位:$pointText | gazeZ:$zText")
-    }
-
-    /**
-     * 行为结果面板（仅确认类别变化时刷新）。
-     *
-     * **时序判定与行为监测页同源**（FACEP-019）：状态机在共享层 [AlgoSession] 的算法
-     * 结果入口统一喂入，本页只读取 [AlgoSession.lastBehaviorClass]，**逻辑天然一致**，
-     * 不存在"两处各持实例导致判定漂移"的问题。
-     */
-    private fun updateBehaviorPanel(result: IFaceIDAlgorithm.FaceIDResult) {
-        val rawClass = result.behaviorClass
-
-        // 无人脸/行为无效：共享状态机内部已复位，这里仅同步 UI 为"正常"
-        if (rawClass < 0f) {
-            if (mLastBehaviorClass != -1) {
-                mLastBehaviorClass = -1
-                mBehaviorResult.text = getString(R.string.fusion_behavior_class,
-                    getString(R.string.behavior_normal))
-            }
-            return
-        }
-
-        // 读取共享层时序确认结果（与行为监测页同源）
-        val confirmed = mAlgoSession?.lastBehaviorClass ?: BehaviorStateMachine.CLASS_NORMAL
-        if (confirmed == mLastBehaviorClass) return
-        mLastBehaviorClass = confirmed
-
-        val text = when (confirmed) {
-            BehaviorStateMachine.CLASS_SMOKING -> getString(R.string.behavior_smoking)
-            BehaviorStateMachine.CLASS_PHONE -> getString(R.string.behavior_calling)
-            BehaviorStateMachine.CLASS_NORMAL -> getString(R.string.behavior_normal)
-            else -> getString(R.string.behavior_unknown)
-        }
-        mBehaviorResult.text = getString(R.string.fusion_behavior_class, text)
-        Log.i(TAG, "behavior: raw=${rawClass.toInt()} confirmed=$confirmed text=$text")
+        // 2. 结果条目：统一由共享面板渲染（与回放页录制模式同一套口径）
+        mPanel.render(result, mAlgoSession, dispatch)
     }
 
     /** 停止预览并释放引用计数。 */
@@ -346,9 +193,11 @@ class FusionMonitorActivity : AppCompatActivity() {
             mBridge?.clearFaces()
             mBridge = null
             mDispatcher?.close()
+            mTelemetry?.stop()
             mFrameSession?.release()
             mAlgoSession?.setResultCallback(null)
             mAlgoSession?.release()
+            mPanel.reset()
         } catch (e: Exception) {
             Log.e(TAG, "stopPreview: error", e)
         } finally {
@@ -359,12 +208,12 @@ class FusionMonitorActivity : AppCompatActivity() {
     }
 
     /** JNI 帧读取（复用 NativeFrameReader 公共能力）。 */
-    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? {
-        return NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean {
+        return NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
     }
 
     companion object {
-        /** 融合监测 flag：一次推理获得识别/疲劳/分心/行为全部能力。 */
+        /** 融合监测 flag：一次推理获得识别/疲劳/分心/行为/眼动融合全部能力。 */
         private val FUSION_FLAG =
             atlas.face.sdk.FaceFlag.DETECTION or
             atlas.face.sdk.FaceFlag.RECOGNITION or
@@ -372,7 +221,8 @@ class FusionMonitorActivity : AppCompatActivity() {
             atlas.face.sdk.FaceFlag.HEADPOSE or
             atlas.face.sdk.FaceFlag.GAZE or
             atlas.face.sdk.FaceFlag.LANDMARK or
-            atlas.face.sdk.FaceFlag.BEHAVIOR
+            atlas.face.sdk.FaceFlag.BEHAVIOR or
+            atlas.face.sdk.FaceFlag.EYE_LANDMARK
 
         /** DMS zone 英文名（与 FaceOverlayView 对齐）。 */
         private val ZONE_NAMES = arrayOf(

@@ -91,7 +91,10 @@ val compileSdkVersion: Int by extra(31)
 val minSdkVersion: Int by extra(29)
 val targetSdkVersion: Int by extra(29)
 // face-sdk 本地 maven 仓库坐标版本（发布在 ~/.m2，坐标 atlas.sdk.face:face-sdk）
-val faceSdkVersion: String by extra("1.0.4")
+// 1.1.x：结果协议重构为 TLV 字段流（FaceResult + 稳定字段 ID + CORE/STANDARD/DEBUG
+//         分层输出），标定状态支持 export/import JSON。
+// 1.1.1：SDK 导出 FaceProps.TIER_* 常量，新增 FaceResult.bytes()/eyePatch() 访问器。
+val faceSdkVersion: String by extra("1.1.0")
 val aosp_car_lib: String by extra("com.android.car:lib")
 val aosp_car_lib_version: String by extra("1.0.6")
 val aosp_framework: String by extra("com.android:framework")
@@ -118,7 +121,14 @@ with(extensions["mavenrepo"] as pizzk.gradle.plugin.index.MavenRepoConfig) {
 afterEvaluate {
     val api = pizzk.gradle.plugin.comm.GlobalContext.value<MavenRepoApi>()
     val script = api?.script(project, repo_common_name)
-    val obj = script?.load(repo_common_jars, repo_common_jars_node, repo_product_name)
+    // 本机若无 skylink_maven 访问权限，~/.m2repo 下不会有该脚本；
+    // 此时跳过 xbootclasspath 设置（本工程未使用仅 framework.jar 才有的隐藏 API）。
+    val obj = try {
+        script?.load(repo_common_jars, repo_common_jars_node, repo_product_name)
+    } catch (e: Exception) {
+        logger.warn("maven repo: 缺少 ${repo_common_jars}，跳过 xbootclasspath: ${e.message}")
+        null
+    }
     val handle = obj as? GroovyObject ?: return@afterEvaluate
     val fwk = listOf(aosp_framework, aosp_framework_version)
     val path = handle.invokeMethod("jar", fwk) as? String ?: ""

@@ -66,12 +66,21 @@
     <string name="enroll_name_duplicate">该名称已存在</string>
     <string name="enroll_confirm">确认</string>
     <string name="enroll_cancel">取消</string>
+    <string name="enroll_slot_front">前</string>
+    <string name="enroll_slot_left">左</string>
+    <string name="enroll_slot_right">右</string>
+    <string name="enroll_slot_capturing">采集中…</string>
+    <string name="enroll_slot_done">✓ %1$s</string>
+    <string name="enroll_slot_hint">请依次采集前 / 左 / 右三个角度</string>
+    <string name="enroll_slot_active">正在采集：%1$s，请保持面向镜头</string>
+    <string name="enroll_slot_finished">「%1$s」采集完成</string>
+    <string name="enroll_slot_all_done">三个角度采集完成，请输入名称</string>
     <string name="enroll_delete_confirm">确定删除「%1$s」？</string>
     <string name="enroll_delete_title">删除人脸</string>
     <string name="enroll_list_empty">暂未录入任何人脸</string>
     <string name="enroll_manage_title">已录入人脸</string>
     <string name="enroll_delete_success">已删除：%1$s</string>
-    <string name="unregistered_face">未录入人脸</string>
+    <string name="unregistered_face">未录入</string>
     <string name="manage_done">完成</string>
     <string name="manage_delete_selected">删除选中</string>
     <string name="manage_title_format">已录入人脸（%1$d）</string>
@@ -102,6 +111,7 @@
     <string name="home_btn_behavior">行为监测</string>
     <string name="home_btn_fusion">融合监测</string>
     <string name="home_btn_stream_test">推流测试校验</string>
+    <string name="home_btn_playback">历史回放</string>
 
     <!-- 推流测试校验（对接 media_record：预览 + 录制/推流接口调用） -->
     <string name="stream_test_title">推流测试校验</string>
@@ -133,17 +143,23 @@
     <string name="fusion_panel_behavior">行为监测</string>
     <string name="fusion_rec_face">识别结果：%1$s</string>
     <string name="fusion_rec_conf">置信度：%1$s</string>
+    <string name="fusion_rec_conf_sim">置信度：%1$s | 相似度：%2$s</string>
     <string name="fusion_rec_enrolled">已录入：%1$d</string>
     <string name="fusion_fatigue_level">疲劳等级：%1$s</string>
-    <string name="fusion_fatigue_eye">眼睛：%1$s  开合度 %2$.2f</string>
+    <string name="fusion_fatigue_eye">眼睛：%1$s</string>
     <string name="fusion_fatigue_mouth">嘴巴：%1$s  开合度 %2$.2f</string>
     <string name="fusion_behavior_class">行为：%1$s</string>
+    <string name="fusion_switch_local_eye_mouth">眼嘴判定：开=本地68点 / 关=算法输出</string>
     <string name="fusion_zone_hint">分心区域：%1$s</string>
     <string name="fusion_no_face">未检测到人脸</string>
     <string name="fusion_eye_open">睁眼</string>
     <string name="fusion_eye_closed">闭眼</string>
     <string name="fusion_mouth_open">张嘴</string>
     <string name="fusion_mouth_closed">闭嘴</string>
+
+    <!-- 回放页左右面板标题 -->
+    <string name="playback_panel_recorded">录制结果</string>
+    <string name="playback_panel_live">当前算法</string>
     <string name="behavior_preview_only">预览中（吸烟/打电话监测待算法更新）</string>
     <string name="behavior_smoking">吸烟中！</string>
     <string name="behavior_calling">打电话中</string>
@@ -174,4 +190,44 @@
     <string name="distraction_status_ok">分心状态：正常</string>
     <string name="distraction_status_active">⚠ 分心！</string>
     <string name="distraction_speed_na">车速：N/A</string>
+
+    <!-- 视线基准（base）标定：眼球转动中心几何视线（face-sdk 1.0.7） -->
+    <string name="gaze_base_btn_capture">拍摄基准</string>
+    <string name="gaze_base_btn_capturing">采集中…</string>
+    <string name="gaze_base_none">眼基准：未标定（点「拍摄基准」正对摄像头采集）</string>
+    <string name="gaze_base_saved">眼基准：已标定（%1$s，%2$d 帧）</string>
+    <string name="gaze_base_default">眼基准：配置默认值（点「拍摄基准」按本人重新校准）</string>
+    <string name="gaze_base_capturing">眼基准采集中 %1$d%%（请目视正前方）</string>
+    <string name="gaze_base_failed">基准采集失败：%1$s</string>
+    <!-- 分心页左侧姿态明细（车辆系：Y+ 向左 / P+ 抬头；外参基线标定后
+         以标定姿态为 0 点，与左下角 6 罗盘口径一致） -->
+    <string name="pose_detail_title">车辆系角度（Y+左 / P+抬头）</string>
+    <string name="pose_detail_row">%1$s  Y %2$6s  P %3$6s</string>
+    <string name="pose_detail_head">头姿</string>
+    <string name="pose_detail_left_eye">左眼</string>
+    <string name="pose_detail_right_eye">右眼</string>
+    <string name="pose_detail_fused">视线</string>
+
+    <!-- 融合监测页：眼动融合视线 + 眼基准状态 -->
+    <string name="fusion_panel_gaze">眼动融合视线</string>
+    <string name="fusion_gaze_eye">融合视线：Y %1$.1f° / P %2$.1f°（%3$s）</string>
+    <string name="fusion_gaze_fallback">兜底(-50°)</string>
+    <string name="fusion_gaze_eye_only">眼部融合</string>
+    <string name="fusion_eye_base_none">眼基准：未标定（请到分心页拍摄基准）</string>
+    <string name="fusion_eye_base_ready">眼基准：已标定（%1$s，%2$d 帧）</string>
+    <string name="fusion_eye_base_default">眼基准：配置默认值（建议到分心页重拍）</string>
+    <string name="fusion_eye_scope_dual">双眼</string>
+    <string name="fusion_eye_scope_single">单眼</string>
+
+    <!-- 局域网头姿/视线传输（UDP → PC 上的 Rerun 虚拟座舱） -->
+    <string name="lan_telemetry_btn_start">开始传输</string>
+    <string name="lan_telemetry_btn_stop">停止传输</string>
+    <string name="lan_telemetry_btn_target">目标地址</string>
+    <string name="lan_telemetry_idle">传输未开启 · 目标 %1$s:%2$d</string>
+    <string name="lan_telemetry_sending">传输中 → %1$s · 已发 %2$d 帧</string>
+    <string name="lan_telemetry_error">传输异常：%1$s</string>
+    <string name="lan_telemetry_target_title">局域网传输目标</string>
+    <string name="lan_telemetry_target_msg">UDP 端口 :%1$d（PC 上运行 cabin_scene.py）\n当前：%2$s</string>
+    <string name="lan_telemetry_discovering">正在扫描本网段…</string>
+    <string name="lan_telemetry_discover_fail">未发现中继：请手动填写 PC 的 IP</string>
 </resources>

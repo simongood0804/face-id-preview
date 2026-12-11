@@ -6,4 +6,13 @@
         <!-- 固定黑色 window 背景，避免冷启动（GL 首帧前）闪白屏 -->
         <item name="android:windowBackground">@android:color/black</item>
     </style>
+
+    <!-- 回放页左右结果面板：每项占一行 -->
+    <style name="PlaybackResultRow">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:textColor">#CCCCCC</item>
+        <item name="android:textSize">12sp</item>
+    </style>
 </resources>

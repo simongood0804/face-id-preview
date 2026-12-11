@@ -5,6 +5,7 @@ import atlas.face.sdk.FaceFlag
 import com.skyworth.faceid.algorithm.IFaceIDAlgorithm
 import com.skyworth.faceid.bus.BusHub
 import com.skyworth.faceid.bus.BusPublisher
+import com.skyworth.faceid.algorithm.FrameLog
 import com.skyworth.faceid.bus.BusSubscriber
 import com.skyworth.faceid.bus.ServiceRegistry
 import com.skyworth.faceid.zone.HeadRayZoneDetector
@@ -182,11 +183,13 @@ class SignalDispatcher(
                 val t = result.headHwTSafe
                 val tStr = if (t != null && t.size >= 3) "[%.1f, %.1f, %.1f]".format(t[0], t[1], t[2]) else "null"
                 val dStr = if (d != null && d.size >= 3) "[%.3f, %.3f, %.3f]".format(d[0], d[1], d[2]) else "null"
-                Log.i(TAG, "headRay: distracted=${hp.isDistracted} gazeZHeight=${hp.intersectY68Z} " +
-                    "point=${headRay.pointName(hp.pointId)}" +
-                    (hp.intersectZ75?.let { " xy@Z750=(${it[0]}, ${it[1]})" } ?: "") +
-                    " | headHwT=$tStr headDir=$dStr " +
-                    "yaw=${result.headDirYaw} pitch=${result.headDirPitch}")
+                if (FrameLog.VERBOSE) {
+                    Log.i(TAG, "headRay: distracted=${hp.isDistracted} gazeZHeight=${hp.intersectY68Z} " +
+                        "point=${headRay.pointName(hp.pointId)}" +
+                        (hp.intersectZ75?.let { " xy@Z750=(${it[0]}, ${it[1]})" } ?: "") +
+                        " | headHwT=$tStr headDir=$dStr " +
+                        "yaw=${result.headDirYaw} pitch=${result.headDirPitch}")
+                }
                 if (d != null && d.size >= 3) {
                     lastLoggedDirY = d[1]
                     lastLoggedDirZ = d[2]

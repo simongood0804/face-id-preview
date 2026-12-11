@@ -1072,8 +1072,8 @@ class StreamTestActivity : AppCompatActivity() {
     }
 
     /** JNI 帧读取（本页不使用算法分发，仅为 FrameSession 构造签名提供）。 */
-    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int): ByteArray? =
-        NativeFrameReader.readHardwareBuffer(hwBuffer, width, height)
+    private fun readFrame(hwBuffer: HardwareBuffer, width: Int, height: Int, out: ByteArray): Boolean =
+        NativeFrameReader.readHardwareBufferRgb(hwBuffer, width, height, out)
 
     /** 追加一行日志到左侧面板。 */
     private fun appendLog(line: String) {
